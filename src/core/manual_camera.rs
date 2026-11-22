@@ -321,9 +321,12 @@ impl ManualCameraCatalog {
             geometry.readout.clone()
         } else if brand.id == "LUMIX" {
             use telemetry_parser::lumix_readout::{self as readout, ReadoutContext};
-            input.additional_data.get(readout::CONTEXT_KEY)
-                .and_then(|v| serde_json::from_value::<ReadoutContext>(v.clone()).ok())
-                .and_then(|ctx| readout::resolve_readout(&self.database, model_name, &ctx, &tags))
+            let context = input.additional_data.get(readout::CONTEXT_KEY)
+                .and_then(|v| serde_json::from_value::<ReadoutContext>(v.clone()).ok());
+            readout::resolve_readout_or_estimate(
+                &self.database, model_name, context.as_ref(), [res_w, res_h], input.fps,
+                readout_scale, &tags,
+            )
         } else {
             self.database.lookup_readout(
                 &brand.id,
@@ -339,7 +342,6 @@ impl ManualCameraCatalog {
         };
         let (frame_readout_time, readout_estimated) = match readout {
             Some(result) => (Some(result.readout_time_ms), result.is_estimated),
-            None if brand.id == "LUMIX" => (None, false),
             None => (
                 Some(half_frame_readout_time(if kinefinity_geometry.is_some() {
                     numeric_hint(&input.additional_data, &["sensor_fps"])
@@ -852,12 +854,22 @@ mod tests {
         assert_eq!(proxy.frame_readout_time,raw.frame_readout_time);
         source.additional_data["lumix_readout"]["pipeline"]="native".into();
         let native=catalog.resolve(&selection,&source).unwrap();
-        assert_eq!(native.frame_readout_time,None);
-        assert!(!native.readout_estimated);
+        assert_eq!(native.frame_readout_time,Some(14.3));
+        assert!(native.readout_estimated);
         source.additional_data["lumix_readout"]["recorded_ms"] = 7.25.into();
         let recorded = catalog.resolve(&selection, &source).unwrap();
         assert_eq!(recorded.frame_readout_time, Some(7.25));
         assert!(!recorded.readout_estimated);
+
+        source.additional_data = serde_json::json!({});
+        source.size = (3536, 2656);
+        let legacy = catalog.resolve(&selection, &source).unwrap();
+        assert_eq!(legacy.frame_readout_time, Some(14.3));
+        assert!(legacy.readout_estimated);
+        source.size = (1920, 1080);
+        let no_column = catalog.resolve(&selection, &source).unwrap();
+        assert_eq!(no_column.frame_readout_time, Some(10.0));
+        assert!(no_column.readout_estimated);
     }
 
     #[test]
