@@ -561,6 +561,7 @@ Rectangle {
     QtObject {
         id: batchState;
         property bool active: false;
+        property string smoothingMethod: "";
         property real smoothness: 50;
         property bool horizonLock: false;
         property bool autoRotate: false;
@@ -692,6 +693,7 @@ Rectangle {
         _batchApplySuppressed = true;
         try {
             const p = JSON.parse(render_queue.get_job_display_params(primaryJobId));
+            batchState.smoothingMethod = p.smoothing_method || "";
             // Absent stabilization keys mean "unknown" (reference-form or missing
             // project_data — see queue-display-params-reference-form): keep the
             // current batchState values so the panel mirror never pushes
@@ -737,6 +739,29 @@ Rectangle {
         batchApplyTimer.restart();
     }
 
+    function batchParamJobIds() {
+        const selected = Object.keys(videoArea.queue.selectedJobs).map(Number);
+        return selected.length || !window.isSimpleMode ? selected : JSON.parse(render_queue.get_all_video_job_ids_json());
+    }
+
+    function applyBatchSmoothingMethod(name) {
+        const ids = batchParamJobIds();
+        const editing = render_queue.editing_job_id;
+        const updatePreview = ids.includes(editing) && videoArea.vid.loaded && !videoArea.queueEditLoading;
+        const wasClean = updatePreview && videoArea.editingBaselineSnapshot
+            && videoArea.editingBaselineSnapshot === videoArea.currentEditingSnapshot();
+        render_queue.batch_update_params(JSON.stringify(ids), JSON.stringify({ smoothing_method: name }));
+        if (updatePreview) {
+            // A later preview save includes the method along with the user's other edits.
+            const project = JSON.parse(render_queue.get_gyroflow_data(editing) || "{}");
+            if (project.stabilization && project.stabilization.method === name) {
+                window.stab.restoreBatchPreviewMethod(project.stabilization);
+                if (wasClean) videoArea.captureEditingBaseline();
+            }
+        }
+        loadBatchParams();
+    }
+
     function applyBatchParams() {
         if (useMobileWorkspace) { flushMobileSettings(); return; }
         if (!videoArea.queue) return;
@@ -748,16 +773,7 @@ Rectangle {
         params.lens_correction = batchState.lensCorrection;
         if (batchState.framerate > 0) params.framerate = batchState.framerate;
 
-        const selectedIds = Object.keys(videoArea.queue.selectedJobs).map(Number);
-        let effectiveJobIds = selectedIds;
-        if (selectedIds.length === 0 && window.isSimpleMode) {
-            try {
-                effectiveJobIds = JSON.parse(render_queue.get_all_video_job_ids_json());
-            } catch(e) {
-                console.log("applyBatchParams: get_all_video_job_ids_json parse error:", e);
-                effectiveJobIds = [];
-            }
-        }
+        const effectiveJobIds = batchParamJobIds();
         if (effectiveJobIds.length === 0) return;
         render_queue.auto_rotate = batchState.autoRotate;
         render_queue.set_batch_auto_rotate(JSON.stringify(effectiveJobIds), batchState.autoRotate);
@@ -768,7 +784,8 @@ Rectangle {
     function syncBatchToStabPanel() {
         // Full mode: Stabilization.qml
         if (window.stab) {
-            window.stab.displaySmoothingParam("smoothness", batchState.smoothness / 100.0);
+            if (batchState.active) window.stab.batchSmoothnessSlider.setValueFromBackend(batchState.smoothness / 100.0);
+            else window.stab.displaySmoothingParam("smoothness", batchState.smoothness / 100.0);
             if (batchState.horizonLock) window.stab.horizonSlider.value = batchState.horizonLockAmount;
             window.stab.horizonCb.checked = batchState.horizonLock;
             window.stab.croppingMode.currentIndex = batchState.zoomMode;

@@ -127,9 +127,17 @@ TestCase {
     QtObject {
         id: backendStub
         property bool has_video_jobs: false
+        property string status: "inactive"
+        property var methodUpdates: []
+        property int editing_job_id: 0
+        function get_gyroflow_data(id) {
+            const method = methodUpdates.slice(-1)[0][1].smoothing_method;
+            return JSON.stringify({stabilization: {method:method, smoothing_params:[{name:"smoothness",value:.67}]}});
+        }
         property bool batch_sync_ai_method: false
         function has_match_results() { return false; }
-        function get_all_video_job_ids_json() { return "[]"; }
+        function get_all_video_job_ids_json() { return "[11,22]"; }
+        function batch_update_params(ids, params) { methodUpdates.push([JSON.parse(ids), JSON.parse(params)]); }
         function set_batch_auto_rotate(ids, value) { }
         function reapply_batch_auto_rotate(ids) { }
     }
@@ -140,10 +148,13 @@ TestCase {
         property bool useMobileWorkspace: false
         property bool syncDirty: false
         property var stab: null
+        property var batchActions: null
+        function applyBatchSmoothingMethod(name) { batchActions.applyBatchSmoothingMethod(name); }
         property real width: 540
         property real height: 900
         property var batchState: QtObject {
             property bool active: false
+            property string smoothingMethod: ""
             property real smoothness: 50
             property bool horizonLock: false
             property real horizonLockAmount: 100
@@ -157,6 +168,12 @@ TestCase {
         property var exportSettings: ({originalWidth:1920,originalHeight:1080})
         property var vidInfo: ({metadataRotation:0})
         property var videoArea: QtObject {
+            property string editingBaselineSnapshot: "clean"
+            property string snapshot: "clean"
+            property int captures: 0
+            property bool queueEditLoading: false
+            function currentEditingSnapshot() { return snapshot; }
+            function captureEditingBaseline() { captures++; }
             property var vid: QtObject { property bool loaded: true; property real timestamp: 0; property real frameRate: 30; property int videoWidth:1920; property int videoHeight:1080; }
             property var timeline: QtObject { property real scaledFps: 30; function getTimestamp() { return 0; } function getTimestampUs() { return 0; } }
             property var queue: QtObject { property var gyroFilesInfo: []; property bool shown:false; property var selectedJobs:({}); property int selectedCount:0; property int matchVersion:0; }
@@ -255,13 +272,48 @@ TestCase {
         compare(controllerStub.methodCalls,[2]); compare(full.smoothingMethodId,2);
         for (const panel of [full,simple]) { compare(methodControl(panel).currentIndex,-1); compare(methodControl(panel).displayText,"Plain 3D"); }
     }
-    function test_method_selection_does_not_act_as_a_batch_or_mobile_setting() {
+    function test_batch_method_selection_uses_selection_or_all_and_keeps_mobile_hidden() {
+        const request = new XMLHttpRequest();
+        request.open("GET", Qt.resolvedUrl("../../src/ui/App.qml"), false); request.send();
+        const source = request.responseText.replace(/\r\n/g, "\n");
+        function appFunction(name) {
+            const start = source.indexOf("function " + name + "(");
+            verify(start >= 0, name);
+            return source.slice(start, source.indexOf("\n    }", start) + 6);
+        }
+        windowStub.batchActions = Qt.createQmlObject("import QtQuick; QtObject { property var videoArea: window.videoArea; function loadBatchParams() { window.batchState.smoothingMethod = render_queue.methodUpdates.slice(-1)[0][1].smoothing_method; } "
+            + appFunction("batchParamJobIds") + "\n" + appFunction("applyBatchSmoothingMethod") + "}", testCase);
         const full=fullPanel(), simple=simplePanel(); clearCalls();
+        backendStub.methodUpdates=[];
+        windowStub.videoArea.queue.selectedJobs=({});
+        windowStub.batchState.smoothingMethod="Default";
         windowStub.batchState.active=true;
+        for (const panel of [full,simple]) { verify(methodControl(panel).enabled); compare(methodControl(panel).currentIndex,0); }
+        chooseMethod(simple,1);
+        compare(backendStub.methodUpdates[0],[[11,22],{smoothing_method:"Optimal path"}]);
+        compare(methodControl(full).currentIndex,1);
+        windowStub.videoArea.queue.selectedJobs=({"22":true});
+        chooseMethod(full,0);
+        compare(backendStub.methodUpdates[1],[[22],{smoothing_method:"Default"}]);
+        compare(methodControl(simple).currentIndex,0);
+        compare(controllerStub.methodCalls.length,0);
+        backendStub.editing_job_id=22;
+        chooseMethod(simple,1);
+        compare(controllerStub.methodId,4);
+        fuzzyCompare(controllerStub.smoothness,.67,.000001);
+        compare(windowStub.videoArea.captures,1);
+        windowStub.videoArea.snapshot="unsaved trim";
+        chooseMethod(simple,0);
+        compare(controllerStub.methodId,1);
+        compare(windowStub.videoArea.captures,1);
+        backendStub.editing_job_id=0;
+        backendStub.status="active";
         for (const panel of [full,simple]) verify(!methodControl(panel).enabled);
+        backendStub.status="inactive";
         windowStub.batchState.active=false; windowStub.useMobileWorkspace=true;
         for (const panel of [full,simple]) verify(!methodControl(panel).visible);
-        compare(controllerStub.methodCalls.length,0);
+        compare(settingsStub.writes.length,0);
+        windowStub.batchActions.destroy(); windowStub.batchActions=null;
     }
     function test_method_preference_survives_restart_without_the_strength_data() {
         return [{tag:"Default",method:0,id:1,strength:.15,budget:180}, {tag:"Optimal",method:1,id:4,strength:.5,budget:120}];

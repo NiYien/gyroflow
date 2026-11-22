@@ -1368,6 +1368,13 @@ fn update_project_data_batch_params(data: &mut serde_json::Value, params: &serde
     };
 
     if let Some(stab) = obj.get_mut("stabilization").and_then(|s| s.as_object_mut()) {
+        if let Some(method) = params.get("smoothing_method") {
+            stab.insert("method".into(), method.clone());
+            stab.insert("smoothing_params".into(), params["smoothing_params"].clone());
+        }
+        if let Some(limit) = params.get("max_zoom") {
+            stab.insert("max_zoom".into(), limit.clone());
+        }
         if let Some(smoothness) = params.get("smoothness").and_then(|v| v.as_f64()) {
             if let Some(sp) = stab
                 .get_mut("smoothing_params")
@@ -1434,6 +1441,26 @@ fn update_project_data_batch_params(data: &mut serde_json::Value, params: &serde
             }
         }
     }
+}
+
+fn select_saved_smoothing_method(saved: &serde_json::Value, id: usize, edits: &mut serde_json::Value) {
+    let mut smoothing = core::smoothing::Smoothing::default();
+    smoothing.set_current(id);
+    // An exported project retains only its active algorithm's parameters.
+    if saved["method"] == edits["smoothing_method"] && saved["smoothing_params"].is_array() {
+        if let Some(value) = saved_smoothness(saved) {
+            smoothing.current_mut().set_parameter("smoothness", value);
+        }
+        edits["smoothing_params"] = saved["smoothing_params"].clone();
+    } else {
+        edits["smoothing_params"] = smoothing.project_parameters();
+    }
+    edits["max_zoom"] = serde_json::json!(smoothing.method_zoom_limit());
+}
+
+fn saved_smoothness(stabilization: &serde_json::Value) -> Option<f64> {
+    stabilization["smoothing_params"].as_array()?.iter()
+        .find(|param| param["name"] == "smoothness")?["value"].as_f64()
 }
 
 fn retain_stabilization_requirement(source: &core::gyro_source::FileMetadata, replacement: &mut core::gyro_source::FileMetadata) {
@@ -7194,16 +7221,7 @@ impl RenderQueue {
                     .filter(|v| v.get("stabilization").is_some());
                 if let Some(v) = parsed {
                     let stab = v.get("stabilization").cloned().unwrap_or_default();
-                    let smoothness = stab
-                        .get("smoothing_params")
-                        .and_then(|p| p.as_array())
-                        .and_then(|arr| {
-                            arr.iter().find(|x| {
-                                x.get("name").and_then(|n| n.as_str()) == Some("smoothness")
-                            })
-                        })
-                        .and_then(|x| x.get("value").and_then(|v| v.as_f64()))
-                        .unwrap_or(0.5);
+                    let smoothness = saved_smoothness(&stab).unwrap_or(0.5);
                     let horizon_lock_amount = stab
                         .get("horizon_lock_amount")
                         .and_then(|v| v.as_f64())
@@ -7262,6 +7280,7 @@ impl RenderQueue {
                         .and_then(|ds| ds.as_str())
                         .unwrap_or("");
                     let result = serde_json::json!({
+                        "smoothing_method": stab.get("method"),
                         "smoothness": smoothness,
                         "horizon_lock_amount": horizon_lock_amount,
                         "lens_correction": lens_correction,
@@ -7292,6 +7311,7 @@ impl RenderQueue {
             }
 
             let result = serde_json::json!({
+                "smoothing_method": job.stab.as_ref().map(|stab| stab.smoothing.read().current().get_name()),
                 "auto_rotate": job.auto_rotate,
                 "source_fps": 0.0,
                 "framerate": 0.0,
@@ -7669,29 +7689,59 @@ impl RenderQueue {
         params: &serde_json::Value,
         writeback_enabled: bool,
     ) {
+        let method = match params.get("smoothing_method") {
+            Some(name) => match name.as_str() {
+                Some("Default") => Some(1),
+                Some("Optimal path") => Some(core::smoothing::OPTIMAL_ID),
+                _ => return,
+            },
+            None => None,
+        };
         for &job_id in job_ids {
             let mut export_settings = None;
             if let Some(job) = self.jobs.get_mut(&job_id) {
+                if method.is_some() && (job.pending_reset_requeue
+                    || self.queue.borrow()[job.queue_index].status == JobStatus::Rendering
+                    || job.stab.as_ref().is_some_and(|stab| stab.in_flight_count.load(SeqCst) > 0)) {
+                    continue;
+                }
+                let mut edits = params.clone();
+                if let Some(stab) = &job.stab {
+                    if let Some(id) = method {
+                        stab.set_smoothing_method(id);
+                        stab.reset_smoothing_max_zoom();
+                        edits["smoothing_params"] = stab.smoothing.read().project_parameters();
+                    }
+                    apply_batch_params_to_stab(stab, params);
+                    let current = stab.params.read();
+                    if method.is_some() || (params.get("smoothness").is_some() && current.max_zoom_linked) {
+                        edits["max_zoom"] = serde_json::json!(current.max_zoom);
+                    }
+                    export_settings = Some(job.render_options.settings_string(current.get_scaled_fps()));
+                }
                 if let Some(ref mut data_str) = job.project_data {
                     if writeback_enabled {
                         deref_project_file_reference(data_str);
                     }
                     if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(data_str) {
-                        update_project_data_batch_params(&mut data, params);
+                        if let Some(id) = method.filter(|_| job.stab.is_none()) {
+                            if !data["stabilization"].is_object() { continue; }
+                            select_saved_smoothing_method(&data["stabilization"], id, &mut edits);
+                        }
+                        update_project_data_batch_params(&mut data, &edits);
                         *data_str = serde_json::to_string(&data).unwrap_or_default();
                     }
                 }
-                if let Some(ref stab) = job.stab {
-                    apply_batch_params_to_stab(stab, params);
-                    export_settings =
-                        Some(job.render_options.settings_string(stab.params.read().get_scaled_fps()));
-                }
+                if method.is_some() && edits.get("smoothing_params").is_none() { continue; }
                 if writeback_enabled {
                     let entry = self
                         .pending_writeback
                         .entry(job_id)
                         .or_insert_with(|| serde_json::json!({}));
-                    if let (Some(obj), Some(new_params)) = (entry.as_object_mut(), params.as_object()) {
+                    if let (Some(obj), Some(new_params)) = (entry.as_object_mut(), edits.as_object()) {
+                        if method.is_some() {
+                            obj.remove("smoothness");
+                        }
                         for (k, v) in new_params {
                             obj.insert(k.clone(), v.clone());
                         }
@@ -27009,6 +27059,53 @@ mod tests {
             Some(0.25)
         );
         assert_eq!(live_data["video_info"]["vfr_fps"].as_f64(), Some(25.0));
+    }
+
+    #[test]
+    fn batch_smoothing_method_updates_selected_jobs_and_their_saved_projects() {
+        let mut queue = queue_with_eta_job(JobStatus::Queued);
+        let live = queue.jobs[&1].stab.as_ref().unwrap().clone();
+        live.set_smoothing_method(1);
+        live.set_smoothing_param("smoothness", 0.22);
+        let original = full_project_json(0.22, serde_json::json!({"45000": 8.5}));
+        queue.jobs.get_mut(&1).unwrap().project_data = Some(original.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let url = filesystem::path_to_url(&dir.path().join("saved.gyroflow").to_string_lossy());
+        filesystem::write(&url, original.as_bytes()).unwrap();
+        let reference = serde_json::json!({"project_file": url}).to_string();
+        for (id, data) in [(2, reference), (3, original.clone())] {
+            let mut job = queue_with_writeback_job(Some(data)).jobs.remove(&1).unwrap();
+            job.queue_index = queue.queue.borrow().row_count() as usize;
+            queue.queue.borrow_mut().push(RenderQueueItem { job_id: id, status: JobStatus::Finished, ..Default::default() });
+            queue.jobs.insert(id, job);
+        }
+
+        queue.batch_update_params_inner(&[1, 2], &serde_json::json!({"smoothness": 0.3}), true);
+        queue.batch_update_params_inner(&[1, 2], &serde_json::json!({"smoothing_method": "Optimal path"}), true);
+        assert_eq!(live.smoothing.read().current_id(), core::smoothing::OPTIMAL_ID);
+        assert!(live.params.read().max_zoom_linked);
+        for id in [1, 2] {
+            let display: serde_json::Value = serde_json::from_str(&queue.get_job_display_params(id).to_string()).unwrap();
+            assert_eq!(display["smoothing_method"], "Optimal path");
+            assert_eq!(display["smoothness"], 0.5);
+            let pending = &queue.pending_writeback[&id];
+            assert!(pending.get("smoothness").is_none());
+            assert!(RenderQueue::rewrite_project_params_on_disk(&url, pending).unwrap());
+            let disk: serde_json::Value = serde_json::from_str(&filesystem::read_to_string(&url).unwrap()).unwrap();
+            let snapshot: serde_json::Value = serde_json::from_str(queue.jobs[&id].project_data.as_ref().unwrap()).unwrap();
+            assert_eq!(disk, snapshot);
+            assert_eq!(disk["stabilization"]["max_zoom"], 120.0);
+            assert_eq!(disk["offsets"]["45000"], 8.5);
+        }
+        assert_eq!(queue.jobs[&3].project_data.as_ref(), Some(&original));
+        assert!(!queue.pending_writeback.contains_key(&3));
+
+        queue.batch_update_params_inner(&[1], &serde_json::json!({"smoothness": 0.75}), true);
+        assert_eq!(queue.pending_writeback[&1]["max_zoom"], 150.0);
+        queue.batch_update_params_inner(&[1], &serde_json::json!({"smoothing_method": "Default"}), true);
+        assert_eq!(live.smoothing.read().current().get_parameter("smoothness"), 0.3);
+        assert_eq!(queue.pending_writeback[&1]["max_zoom"], 180.0);
+        assert_eq!(queue.pending_writeback[&2]["smoothing_method"], "Optimal path");
     }
 
     #[test]

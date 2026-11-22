@@ -68,6 +68,7 @@ Column {
     property bool _importing: false;
 
     readonly property bool _batchActive: window.batchState && window.batchState.active
+    on_BatchActiveChanged: if (!root._batchActive) Qt.callLater(root.refreshSmoothingMethod);
     readonly property var smoothingPanel: window.stab || null;
     onSmoothingPanelChanged: Qt.callLater(root.refreshSmoothingMethod);
 
@@ -239,9 +240,9 @@ Column {
         width: parent.width;
         model: [QT_TRANSLATE_NOOP("Popup", "Default"), QT_TRANSLATE_NOOP("Popup", "Optimal path")];
         visible: !window.useMobileWorkspace;
-        enabled: !!root.smoothingPanel && !root._batchActive;
-        currentIndex: root.smoothingPanel ? [1, 4].indexOf(root.smoothingPanel.smoothingMethodId) : -1;
-        displayText: currentIndex < 0 && root.smoothingPanel ? (smoothingAlgorithms[root.smoothingPanel.smoothingMethodId] || "—") : currentText;
+        enabled: !!root.smoothingPanel && (!root._batchActive || render_queue.status !== "active");
+        currentIndex: root.smoothingPanel ? model.indexOf(root.smoothingPanel.displayedMethod) : -1;
+        displayText: currentIndex < 0 && root.smoothingPanel ? (root.smoothingPanel.displayedMethod || "—") : currentText;
         onActivated: (index) => root.smoothingPanel.selectSmoothingMethod([1, 4][index]);
     }
 

@@ -3949,11 +3949,7 @@ impl StabilizationManager {
     pub fn reset_smoothing_max_zoom(&self) {
         let smooth = self.smoothing.read();
         let optimal = smooth.current_id() == smoothing::OPTIMAL_ID;
-        let limit = match smooth.current_id() {
-            1 => 180.0,
-            smoothing::OPTIMAL_ID => StabilizationParams::optimal_max_zoom(smooth.current().get_parameter("smoothness")),
-            _ => return,
-        };
+        let Some(limit) = smooth.method_zoom_limit() else { return };
         drop(smooth);
         let keyframed = self.is_keyframed(&KeyframeType::MaxZoom);
         let mut params = self.params.write();
@@ -4171,17 +4167,7 @@ impl StabilizationManager {
             let smoothing_lock = self.smoothing.read();
             let smoothing = smoothing_lock.current();
 
-            let mut parameters = smoothing.get_parameters_json();
-            if let serde_json::Value::Array(ref mut arr) = parameters {
-                for v in arr.iter_mut() {
-                    if let serde_json::Value::Object(obj) = v {
-                        *v = serde_json::json!({
-                            "name": obj["name"],
-                            "value": obj["value"]
-                        });
-                    }
-                }
-            }
+            let parameters = smoothing_lock.project_parameters();
             let mut horizon_amount = smoothing_lock.horizon_lock.horizonlockpercent;
             if !smoothing_lock.horizon_lock.lock_enabled {
                 horizon_amount = 0.0;

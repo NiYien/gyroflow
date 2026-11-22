@@ -147,6 +147,24 @@ impl Smoothing {
         self.current_id
     }
 
+    pub fn method_zoom_limit(&self) -> Option<f64> {
+        match self.current_id {
+            1 => Some(180.0),
+            OPTIMAL_ID => Some(crate::StabilizationParams::optimal_max_zoom(self.current().get_parameter("smoothness"))),
+            _ => None,
+        }
+    }
+
+    pub fn project_parameters(&self) -> serde_json::Value {
+        let mut parameters = self.current().get_parameters_json();
+        if let Some(list) = parameters.as_array_mut() {
+            for param in list.iter_mut().filter(|p| p.is_object()) {
+                *param = serde_json::json!({ "name": param["name"], "value": param["value"] });
+            }
+        }
+        parameters
+    }
+
     pub fn current(&self) -> &Box<dyn SmoothingAlgorithm> {
         &self.algs.0[self.current_id]
     }

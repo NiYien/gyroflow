@@ -25,16 +25,32 @@ MenuItem {
     property alias correctionAmount: correctionAmount;
     property alias horizonSlider: horizonSlider;
     property alias batchFramerateField: batchFramerateField;
+    property alias batchSmoothnessSlider: batchSmoothnessSlider;
 
     readonly property bool _batchActive: window.batchState && window.batchState.active
     property bool _importing: false;
     property bool _controlsReady: false;
     property int smoothingMethodId: 4;
+    readonly property string displayedMethod: root._batchActive ? window.batchState.smoothingMethod : smoothingAlgorithms[root.smoothingMethodId];
 
     function selectSmoothingMethod(methodId: int): void {
+        if (root._batchActive) {
+            window.applyBatchSmoothingMethod(smoothingAlgorithms[methodId]);
+            return;
+        }
         root.smoothingMethodId = methodId;
         smoothingMethod.refreshOptions(true);
         settings.setValue("smoothingMethodChoice", smoothingAlgorithms[methodId]);
+    }
+
+    function restoreBatchPreviewMethod(stab: var): void {
+        root.smoothingMethodId = smoothingAlgorithms.indexOf(stab.method);
+        const options = controller.set_smoothing_method(root.smoothingMethodId, false);
+        for (const param of stab.smoothing_params) {
+            const option = options.find(x => x.name === param.name);
+            if (option && option.value !== param.value) controller.set_smoothing_param(param.name, param.value);
+        }
+        smoothingMethod.refreshOptions(true);
     }
 
     function loadGyroflow(obj: var): void {
@@ -317,9 +333,9 @@ MenuItem {
         width: parent.width;
         model: [QT_TRANSLATE_NOOP("Popup", "Default"), QT_TRANSLATE_NOOP("Popup", "Optimal path")];
         visible: !window.useMobileWorkspace;
-        enabled: !root._batchActive;
-        currentIndex: [1, 4].indexOf(root.smoothingMethodId);
-        displayText: currentIndex < 0 ? (smoothingAlgorithms[root.smoothingMethodId] || "—") : currentText;
+        enabled: !root._batchActive || render_queue.status !== "active";
+        currentIndex: model.indexOf(root.displayedMethod);
+        displayText: currentIndex < 0 ? (root.displayedMethod || "—") : currentText;
         onActivated: (index) => root.selectSmoothingMethod([1, 4][index]);
         function refreshOptions(resetZoom: bool): void {
             const wasImporting = root._importing;
@@ -394,18 +410,31 @@ MenuItem {
                 Qt.createQmlObject(qml, smoothingOptions);
                 for (const x of opt_json) root.displaySmoothingParam(x.name, x.value);
 
-                Qt.callLater(updateHorizonLock);
+                if (!root._batchActive) Qt.callLater(updateHorizonLock);
             }
             } finally { root._importing = wasImporting; }
             root.refreshZoomLimit();
         }
     }
 
+    Label {
+        visible: root._batchActive && !window.useMobileWorkspace;
+        text: qsTr("Smoothness");
+        width: parent.width;
+        SliderWithField {
+            id: batchSmoothnessSlider;
+            width: parent.width;
+            from: 0.1; to: 100; scaler: 100; unit: "%"; precision: 1;
+            value: 0.5;
+            defaultValue: root.displayedMethod === "Default" ? 15 : 50;
+            onValueChanged: if (root._controlsReady && root._batchActive) window.batchState.smoothness = value * 100;
+        }
+    }
     Column {
         id: smoothingOptions;
         x: 5 * dpiScale;
         width: parent.width - x;
-        visible: children.length > 0;
+        visible: children.length > 0 && (!root._batchActive || window.useMobileWorkspace);
     }
 
     Column {
