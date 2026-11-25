@@ -14,16 +14,42 @@ pub fn create_texture_from_vk_image(
     is_in: bool,
     drop: bool,
 ) -> wgpu::Texture {
+    create_texture_from_vk_image_with_memory(
+        device,
+        image,
+        width,
+        height,
+        format,
+        is_in,
+        drop,
+        wgpu::hal::vulkan::TextureMemory::External,
+    )
+    .expect("WGPU device is not using Vulkan backend")
+}
+
+pub fn create_texture_from_vk_image_with_memory(
+    device: &Device,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    is_in: bool,
+    drop: bool,
+    memory: wgpu::hal::vulkan::TextureMemory,
+) -> Result<wgpu::Texture, String> {
     let size = wgpu::Extent3d {
-        width: width,
-        height: height,
+        width,
+        height,
         depth_or_array_layers: 1,
     };
     let drop_guard = Box::new(|| ());
 
+    let hal_device = unsafe { device.as_hal::<Vulkan>() }
+        .ok_or_else(|| "WGPU device is not using Vulkan backend".to_string())?;
+
     let texture = unsafe {
         <Vulkan as wgpu::hal::Api>::Device::texture_from_raw(
-            device.as_hal::<Vulkan>().as_ref().unwrap(),
+            &hal_device,
             image,
             &wgpu::hal::TextureDescriptor {
                 label: None,
@@ -41,11 +67,12 @@ pub fn create_texture_from_vk_image(
                 memory_flags: wgpu::hal::MemoryFlags::empty(),
             },
             if drop { None } else { Some(drop_guard) },
-            wgpu::hal::vulkan::TextureMemory::External,
+            memory,
         )
     };
+    std::mem::drop(hal_device);
 
-    unsafe {
+    Ok(unsafe {
         device.create_texture_from_hal::<Vulkan>(
             texture,
             &wgpu::TextureDescriptor {
@@ -63,7 +90,7 @@ pub fn create_texture_from_vk_image(
                 },
             },
         )
-    }
+    })
 }
 
 pub fn create_buffer_from_vk_buffer(

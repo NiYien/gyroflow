@@ -21,6 +21,7 @@ pub enum WgpuError {
     RequestDevice(wgpu::RequestDeviceError),
     ParamCheck,
     NoAvailableAdapter,
+    Interop(String),
 }
 
 #[derive(Clone)]
@@ -142,22 +143,30 @@ impl PassTimestamps {
 }
 impl Drop for WgpuWrapper {
     fn drop(&mut self) {
-        // We need to delete all texture references and then call device.poll() to actually release them properly
+        // Release bind group, pipeline, and wgpu texture handles before waiting on the
+        // device, so GPU work and wgpu-hal image/dedicated memory destruction complete
+        // prior to tearing down any external native handles.
+        self.bind_group = None;
+        self.pipeline = PipelineType::None;
         self.staging_buffer = None;
         self.timestamps = None;
         self.buf_matrices = None;
+        self.buf_coeffs = None;
         self.buf_params = None;
         self.buf_mesh_data = None;
         self.buf_drawing = None;
-        self.in_texture = TextureHolder::default();
-        self.out_texture = TextureHolder::default();
-        self.pipeline = PipelineType::None;
-        self.bind_group = None;
+        self.in_texture.wgpu_texture = None;
+        self.in_texture.wgpu_buffer = None;
+        self.out_texture.wgpu_texture = None;
+        self.out_texture.wgpu_buffer = None;
 
         let _ = self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
         });
+
+        self.in_texture.native_texture = None;
+        self.out_texture.native_texture = None;
     }
 }
 
@@ -531,10 +540,30 @@ impl WgpuWrapper {
                     label: None, size: 16, usage: BufferUsages::STORAGE, mapped_at_creation: false,
                 })),
             };
-            let in_texture = if metal_u16_buffer_compute { placeholder() }
-                else { init_texture(&device, backend, &buffers.input, wgpu_format.0, true) };
-            let out_texture = if metal_u16_buffer_compute { placeholder() }
-                else { init_texture(&device, backend, &buffers.output, wgpu_format.0, false) };
+            let in_texture = if metal_u16_buffer_compute {
+                placeholder()
+            } else {
+                init_texture(&device, backend, &buffers.input, wgpu_format.0, true).map_err(|e| {
+                    log::error!(
+                        target: "gpu",
+                        "wgpu init_texture(input) failed on {} ({backend:?}): {e}",
+                        adapter.get_info().name
+                    );
+                    WgpuError::Interop(e)
+                })?
+            };
+            let out_texture = if metal_u16_buffer_compute {
+                placeholder()
+            } else {
+                init_texture(&device, backend, &buffers.output, wgpu_format.0, false).map_err(|e| {
+                    log::error!(
+                        target: "gpu",
+                        "wgpu init_texture(output) failed on {} ({backend:?}): {e}",
+                        adapter.get_info().name
+                    );
+                    WgpuError::Interop(e)
+                })?
+            };
 
             let uses_textures = in_texture.wgpu_texture.is_some();
             // Kernel source assembly, only needed on a pipeline-cache miss.
@@ -1059,15 +1088,25 @@ impl WgpuWrapper {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
         let upload_timer = super::timing::StageTimer::new(super::timing::Stage::Upload);
-        let _temp_texture = if self.metal_u16_buffer_compute { None } else { handle_input_texture(
-            &self.device,
-            &buffers.input,
-            &self.queue,
-            &mut encoder,
-            &self.in_texture,
-            self.pixel_format,
-            self.padded_out_stride,
-        ) };
+        let _temp_texture = if self.metal_u16_buffer_compute {
+            None
+        } else {
+            match handle_input_texture(
+                &self.device,
+                &buffers.input,
+                &self.queue,
+                &mut encoder,
+                &self.in_texture,
+                self.pixel_format,
+                self.padded_out_stride,
+            ) {
+                Ok(tex) => tex,
+                Err(err) => {
+                    log::error!(target: "gpu", "wgpu handle_input_texture failed on {}: {err}", self.device_name);
+                    return false;
+                }
+            }
+        };
         drop(upload_timer);
 
         if self.params_size < matrices.len() as u64 {
@@ -1267,13 +1306,16 @@ impl WgpuWrapper {
                 }
             }
             _ => {
-                handle_output_texture_post(
+                if let Err(err) = handle_output_texture_post(
                     &self.device,
                     &buffers.output,
                     &self.out_texture,
                     self.pixel_format,
                     sub_index,
-                );
+                ) {
+                    log::error!(target: "gpu", "wgpu handle_output_texture_post failed on {}: {err}", self.device_name);
+                    return false;
+                }
             }
         }
 

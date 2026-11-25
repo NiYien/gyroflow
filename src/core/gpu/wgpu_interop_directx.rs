@@ -5,10 +5,120 @@ use ash::vk::{self, ImageCreateInfo};
 use wgpu::TextureFormat;
 use wgpu::hal::api::Dx12;
 use wgpu::hal::api::Vulkan;
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_NOINTERFACE, GENERIC_ALL, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, E_FAIL, GENERIC_ALL, HANDLE, WAIT_ABANDONED, WAIT_EVENT, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Graphics::{Direct3D11::*, Direct3D12, Dxgi::Common::*, Dxgi::*};
 use windows::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
 use windows::core::Interface;
+
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn new(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn into_raw(mut self) -> HANDLE {
+        let handle = self.0;
+        self.0 = HANDLE::default();
+        handle
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn interpret_wait_result(wait: WAIT_EVENT) -> windows::core::Result<()> {
+    match wait {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(windows::core::Error::new(
+            E_FAIL,
+            "Timed out waiting for D3D11 fence completion",
+        )),
+        WAIT_ABANDONED => Err(windows::core::Error::new(
+            E_FAIL,
+            "D3D11 fence wait was abandoned",
+        )),
+        WAIT_FAILED => Err(windows::core::Error::from_thread()),
+        other => Err(windows::core::Error::new(
+            E_FAIL,
+            format!("Unexpected WaitForSingleObject result: 0x{:08x}", other.0),
+        )),
+    }
+}
+
+pub(crate) fn d3d11_shared_texture_misc_flags(existing_flags: u32) -> u32 {
+    // Request a plain NT shared handle without KeyedMutex so both Vulkan
+    // (VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT without VK_KHR_win32_keyed_mutex)
+    // and D3D12 (OpenSharedHandle) can import the resource cleanly.
+    // Cross-API ordering is enforced explicitly by DirectX11Fence + wgpu device.poll(Wait).
+    let stripped = existing_flags & !(D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32);
+    stripped
+        | (D3D11_RESOURCE_MISC_SHARED.0 as u32)
+        | (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32)
+}
+
+pub(crate) fn vk_image_usage_for_d3d11(is_in: bool) -> vk::ImageUsageFlags {
+    if is_in {
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+    } else {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+    }
+}
+
+pub(crate) fn select_vulkan_memory_type_index(
+    image_type_bits: u32,
+    handle_type_bits: Option<u32>,
+    memory_types: &[vk::MemoryType],
+) -> Result<u32, String> {
+    let eligible_bits = match handle_type_bits {
+        Some(bits) => image_type_bits & bits,
+        None => image_type_bits,
+    };
+    if eligible_bits == 0 {
+        return Err(format!(
+            "No compatible Vulkan memory type for imported D3D11 texture (image_bits=0x{image_type_bits:08x}, handle_bits={handle_type_bits:?})"
+        ));
+    }
+
+    let count = memory_types.len().min(32);
+    for (i, mem_type) in memory_types.iter().take(count).enumerate() {
+        if (eligible_bits & (1u32 << i)) != 0
+            && mem_type
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            return Ok(i as u32);
+        }
+    }
+    for i in 0..count {
+        if (eligible_bits & (1u32 << i)) != 0 {
+            return Ok(i as u32);
+        }
+    }
+
+    Err(format!(
+        "Compatible Vulkan memory type bit falls outside reported memory_types (eligible_bits=0x{eligible_bits:08x}, count={})",
+        memory_types.len()
+    ))
+}
 
 pub struct DirectX11Fence {
     fence: ID3D11Fence,
@@ -26,6 +136,9 @@ impl DirectX11Fence {
             let fence = fence.ok_or(windows::core::Error::new(E_FAIL, "Failed to create fence"))?;
 
             let event = CreateEventA(None, false, false, windows::core::PCSTR::null())?;
+            if event.is_invalid() {
+                return Err(windows::core::Error::from_thread());
+            }
 
             Ok(Self {
                 fence,
@@ -35,23 +148,25 @@ impl DirectX11Fence {
         }
     }
     pub fn synchronize(&self, context: &ID3D11DeviceContext) -> windows::core::Result<()> {
-        let context = context.cast::<ID3D11DeviceContext4>()?;
+        let context4 = context.cast::<ID3D11DeviceContext4>()?;
         let v = self
             .fence_value
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         unsafe {
-            context.Signal(&self.fence, v)?;
+            context4.Signal(&self.fence, v)?;
+            context.Flush();
             self.fence.SetEventOnCompletion(v, self.event)?;
-            WaitForSingleObject(self.event, 5000);
+            interpret_wait_result(WaitForSingleObject(self.event, 5000))
         }
-        Ok(())
     }
 }
 impl Drop for DirectX11Fence {
     fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.event);
+        if !self.event.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
         }
     }
 }
@@ -83,22 +198,12 @@ impl DirectX11SharedTexture {
         from: bool,
     ) -> windows::core::Result<()> {
         unsafe {
-            if let Ok(mutex) = self.intermediate_texture.cast::<IDXGIKeyedMutex>() {
-                mutex.AcquireSync(0, 500)?;
-                if from {
-                    context.CopyResource(&self.intermediate_texture, texture);
-                } else {
-                    context.CopyResource(texture, &self.intermediate_texture);
-                }
-                self.fence.synchronize(context)?;
-                mutex.ReleaseSync(0)?;
-                Ok(())
+            if from {
+                context.CopyResource(&self.intermediate_texture, texture);
             } else {
-                Err(windows::core::Error::new(
-                    E_NOINTERFACE,
-                    "Failed to query IDXGIKeyedMutex",
-                ))
+                context.CopyResource(texture, &self.intermediate_texture);
             }
+            self.fence.synchronize(context)
         }
     }
 }
@@ -108,41 +213,51 @@ pub fn get_shared_texture_d3d11(
     texture: &ID3D11Texture2D,
 ) -> Result<(HANDLE, Option<DirectX11SharedTexture>), Box<dyn std::error::Error>> {
     unsafe {
-        // Try to open or create shared handle if possible
-        if let Ok(dxgi_resource) = texture.cast::<IDXGIResource1>() {
-            if let Ok(handle) = dxgi_resource.CreateSharedHandle(
-                None,
-                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
-                None,
-            ) {
-                if !handle.is_invalid() {
-                    return Ok((handle, None));
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+
+        // Reuse the caller's texture directly only when it already exposes a non-keyed-mutex
+        // NT shared handle; otherwise create an intermediate shared texture and copy through it.
+        let direct_nt_handle_ok = (desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32))
+            != 0
+            && (desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32)) == 0;
+        if direct_nt_handle_ok {
+            if let Ok(dxgi_resource) = texture.cast::<IDXGIResource1>() {
+                if let Ok(handle) = dxgi_resource.CreateSharedHandle(
+                    None,
+                    DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                    None,
+                ) {
+                    if !handle.is_invalid() {
+                        return Ok((handle, None));
+                    }
                 }
             }
         }
 
-        // No shared handle and not possible to create one.
-        // We need to create a new texture and use texture copy from our original one.
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        texture.GetDesc(&mut desc);
-        desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32
-            | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32;
+        // No compatible NT shared handle on the source texture.
+        // Create an intermediate NT-shared texture and copy between them with a D3D11 fence.
+        desc.MiscFlags = d3d11_shared_texture_misc_flags(desc.MiscFlags);
 
         let mut new_texture = None;
         device.CreateTexture2D(&desc, None, Some(&mut new_texture))?;
         if let Some(new_texture) = new_texture {
             let dxgi_resource: IDXGIResource1 = new_texture.cast::<IDXGIResource1>()?;
-            let handle = dxgi_resource.CreateSharedHandle(
+            let handle = OwnedHandle::new(dxgi_resource.CreateSharedHandle(
                 None,
                 DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
                 None,
-            )?;
+            )?);
+            if handle.raw().is_invalid() {
+                return Err("IDXGIResource1::CreateSharedHandle returned an invalid handle".into());
+            }
 
+            let fence = DirectX11Fence::new(device)?;
             Ok((
-                handle,
+                handle.into_raw(),
                 Some(DirectX11SharedTexture {
                     intermediate_texture: new_texture,
-                    fence: DirectX11Fence::new(device)?,
+                    fence,
                 }),
             ))
         } else {
@@ -155,69 +270,138 @@ pub fn create_vk_image_from_d3d11_texture(
     device: &wgpu::Device,
     d3d11_device: &ID3D11Device,
     texture: &ID3D11Texture2D,
-) -> Result<(vk::Image, Option<DirectX11SharedTexture>), Box<dyn std::error::Error>> {
+    is_in: bool,
+) -> Result<(vk::Image, vk::DeviceMemory, Option<DirectX11SharedTexture>), Box<dyn std::error::Error>>
+{
     unsafe {
-        let (handle, shared_texture) = get_shared_texture_d3d11(d3d11_device, texture)?;
+        let (raw_handle, shared_texture) = get_shared_texture_d3d11(d3d11_device, texture)?;
+        let handle = OwnedHandle::new(raw_handle);
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
-
-        let hdevice = device.as_hal::<Vulkan>();
-        let raw_image = {
-            hdevice.map(|device| {
-                let raw_device = device.raw_device();
-                let handle_type = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE; // D3D12_RESOURCE_KHR
-
-                let mut import_memory_info = vk::ImportMemoryWin32HandleInfoKHR::default()
-                    .handle_type(handle_type)
-                    .handle(handle.0 as isize);
-
-                let allocate_info = vk::MemoryAllocateInfo::default()
-                    .push_next(&mut import_memory_info)
-                    .memory_type_index(0);
-
-                let allocated_memory = raw_device.allocate_memory(&allocate_info, None)?;
-
-                let mut ext_create_info =
-                    vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
-
-                // vk::ExportMemoryWin32HandleInfoKHR
-                // ash::extensions::khr::ExternalMemoryWin32::new(, raw_device);
-
-                let image_create_info = ImageCreateInfo::default()
-                    .push_next(&mut ext_create_info)
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(super::wgpu_interop_vulkan::format_wgpu_to_vulkan(
-                        format_dxgi_to_wgpu(desc.Format),
-                    ))
-                    .extent(vk::Extent3D {
-                        width: desc.Width,
-                        height: desc.Height,
-                        depth: desc.ArraySize,
-                    })
-                    .mip_levels(desc.MipLevels)
-                    .array_layers(desc.ArraySize)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(
-                        vk::ImageUsageFlags::COLOR_ATTACHMENT
-                            | vk::ImageUsageFlags::TRANSFER_SRC
-                            | vk::ImageUsageFlags::TRANSFER_DST,
-                    )
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE);
-
-                let raw_image = raw_device.create_image(&image_create_info, None)?;
-
-                raw_device.bind_image_memory(raw_image, allocated_memory, 0)?;
-
-                let _ = CloseHandle(handle);
-
-                Ok::<ash::vk::Image, vk::Result>(raw_image)
-            })
+        if desc.Width == 0 || desc.Height == 0 {
+            return Err(format!(
+                "Invalid D3D11 texture dimensions: {}x{}",
+                desc.Width, desc.Height
+            )
+            .into());
         }
-        .unwrap()?; // TODO: unwrap
+        let wgpu_format = try_format_dxgi_to_wgpu(desc.Format)
+            .ok_or_else(|| format!("Unsupported DXGI texture format: {:?}", desc.Format))?;
 
-        Ok((raw_image, shared_texture))
+        let hdevice = device
+            .as_hal::<Vulkan>()
+            .ok_or("WGPU device is not using Vulkan backend")?;
+        if !hdevice
+            .enabled_device_extensions()
+            .contains(&ash::khr::external_memory_win32::NAME)
+        {
+            return Err("Vulkan device does not enable VK_KHR_external_memory_win32".into());
+        }
+
+        let raw_device = hdevice.raw_device();
+        let raw_instance = hdevice.shared_instance().raw_instance();
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
+
+        let mut ext_create_info =
+            vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
+
+        let image_create_info = ImageCreateInfo::default()
+            .push_next(&mut ext_create_info)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(super::wgpu_interop_vulkan::format_wgpu_to_vulkan(
+                wgpu_format,
+            ))
+            .extent(vk::Extent3D {
+                width: desc.Width,
+                height: desc.Height,
+                depth: 1,
+            })
+            .mip_levels(desc.MipLevels.max(1))
+            .array_layers(desc.ArraySize.max(1))
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk_image_usage_for_d3d11(is_in))
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        let raw_image = raw_device
+            .create_image(&image_create_info, None)
+            .map_err(|e| format!("vkCreateImage for D3D11 interop failed: {e:?}"))?;
+
+        let mem_requirements = raw_device.get_image_memory_requirements(raw_image);
+
+        let ext_win32 = ash::khr::external_memory_win32::Device::new(raw_instance, raw_device);
+        let mut handle_props = vk::MemoryWin32HandlePropertiesKHR::default();
+        let handle_type_bits = match ext_win32.get_memory_win32_handle_properties(
+            handle_type,
+            handle.raw().0 as vk::HANDLE,
+            &mut handle_props,
+        ) {
+            Ok(()) => Some(handle_props.memory_type_bits),
+            Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE) => {
+                raw_device.destroy_image(raw_image, None);
+                return Err(
+                    "vkGetMemoryWin32HandlePropertiesKHR returned ERROR_INVALID_EXTERNAL_HANDLE"
+                        .into(),
+                );
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "gpu",
+                    "vkGetMemoryWin32HandlePropertiesKHR failed ({err:?}); falling back to image memoryTypeBits"
+                );
+                None
+            }
+        };
+
+        let memory_properties =
+            raw_instance.get_physical_device_memory_properties(hdevice.raw_physical_device());
+        let memory_type_count =
+            (memory_properties.memory_type_count as usize).min(memory_properties.memory_types.len());
+        let memory_type_index = match select_vulkan_memory_type_index(
+            mem_requirements.memory_type_bits,
+            handle_type_bits,
+            &memory_properties.memory_types[..memory_type_count],
+        ) {
+            Ok(idx) => idx,
+            Err(err) => {
+                raw_device.destroy_image(raw_image, None);
+                return Err(err.into());
+            }
+        };
+
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(raw_image);
+        let mut import_memory_info = vk::ImportMemoryWin32HandleInfoKHR::default()
+            .handle_type(handle_type)
+            .handle(handle.raw().0 as isize);
+
+        let allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(mem_requirements.size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut dedicated_info)
+            .push_next(&mut import_memory_info);
+
+        let allocated_memory = match raw_device.allocate_memory(&allocate_info, None) {
+            Ok(mem) => mem,
+            Err(e) => {
+                raw_device.destroy_image(raw_image, None);
+                return Err(format!(
+                    "vkAllocateMemory for D3D11 interop failed (size={}, memory_type_index={memory_type_index}): {e:?}",
+                    mem_requirements.size
+                )
+                .into());
+            }
+        };
+
+        if let Err(e) = raw_device.bind_image_memory(raw_image, allocated_memory, 0) {
+            raw_device.free_memory(allocated_memory, None);
+            raw_device.destroy_image(raw_image, None);
+            return Err(format!("vkBindImageMemory for D3D11 interop failed: {e:?}").into());
+        }
+
+        // OwnedHandle closes the NT handle on drop; Vulkan holds its own reference after import.
+        Ok((raw_image, allocated_memory, shared_texture))
     }
 }
 
@@ -228,21 +412,17 @@ pub fn create_dx12_resource_from_d3d11_texture(
 ) -> Result<(Direct3D12::ID3D12Resource, Option<DirectX11SharedTexture>), Box<dyn std::error::Error>>
 {
     unsafe {
-        let (handle, shared_texture) = get_shared_texture_d3d11(d3d11_device, texture)?;
+        let (raw_handle, shared_texture) = get_shared_texture_d3d11(d3d11_device, texture)?;
+        let handle = OwnedHandle::new(raw_handle);
 
-        let hdevice = device.as_hal::<Dx12>();
-        let raw_image = {
-            hdevice.map(|hdevice| {
-                let raw_device = hdevice.raw_device();
+        let hdevice = device
+            .as_hal::<Dx12>()
+            .ok_or("WGPU device is not using DX12 backend")?;
+        let raw_device = hdevice.raw_device();
 
-                let mut resource = None::<Direct3D12::ID3D12Resource>;
-                match raw_device.OpenSharedHandle(handle, &mut resource) {
-                    Ok(_) => Ok(resource.unwrap()),
-                    Err(e) => Err(e),
-                }
-            })
-        }
-        .unwrap()?; // TODO: unwrap
+        let mut resource = None::<Direct3D12::ID3D12Resource>;
+        raw_device.OpenSharedHandle(handle.raw(), &mut resource)?;
+        let raw_image = resource.ok_or("ID3D12Device::OpenSharedHandle returned null resource")?;
 
         Ok((raw_image, shared_texture))
     }
@@ -456,8 +636,8 @@ pub fn create_native_shared_buffer_dx12(
     }
 }
 
-pub fn format_dxgi_to_wgpu(format: DXGI_FORMAT) -> TextureFormat {
-    match format {
+pub fn try_format_dxgi_to_wgpu(format: DXGI_FORMAT) -> Option<TextureFormat> {
+    Some(match format {
         DXGI_FORMAT_R8_UNORM => TextureFormat::R8Unorm,
         DXGI_FORMAT_R8_SNORM => TextureFormat::R8Snorm,
         DXGI_FORMAT_R8_UINT => TextureFormat::R8Uint,
@@ -518,8 +698,12 @@ pub fn format_dxgi_to_wgpu(format: DXGI_FORMAT) -> TextureFormat {
         DXGI_FORMAT_BC6H_SF16 => TextureFormat::Bc6hRgbFloat,
         DXGI_FORMAT_BC7_UNORM => TextureFormat::Bc7RgbaUnorm,
         DXGI_FORMAT_BC7_UNORM_SRGB => TextureFormat::Bc7RgbaUnormSrgb,
-        _ => panic!("Unsupported texture format: {:?}", format),
-    }
+        _ => return None,
+    })
+}
+
+pub fn format_dxgi_to_wgpu(format: DXGI_FORMAT) -> TextureFormat {
+    try_format_dxgi_to_wgpu(format).unwrap_or_else(|| panic!("Unsupported texture format: {:?}", format))
 }
 
 pub fn format_wgpu_to_dxgi(format: TextureFormat) -> DXGI_FORMAT {
@@ -583,5 +767,356 @@ pub fn format_wgpu_to_dxgi(format: TextureFormat) -> DXGI_FORMAT {
         TextureFormat::Bc7RgbaUnorm => DXGI_FORMAT_BC7_UNORM,
         TextureFormat::Bc7RgbaUnormSrgb => DXGI_FORMAT_BC7_UNORM_SRGB,
         _ => panic!("Unsupported texture format: {:?}", format),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_type(flags: vk::MemoryPropertyFlags) -> vk::MemoryType {
+        vk::MemoryType {
+            property_flags: flags,
+            heap_index: 0,
+        }
+    }
+
+    #[test]
+    fn vulkan_memory_type_selection_intersects_handle_and_image_bits() {
+        // Simulate an AMD-style heap layout where type 0 is not valid for the imported handle
+        // and type 2 is DEVICE_LOCAL in the intersection.
+        let types = [
+            mem_type(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            mem_type(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+            mem_type(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE),
+        ];
+        let idx = select_vulkan_memory_type_index(0b111, Some(0b110), &types).unwrap();
+        assert_eq!(idx, 2);
+    }
+
+    #[test]
+    fn vulkan_memory_type_selection_falls_back_when_no_device_local_in_intersection() {
+        let types = [
+            mem_type(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            mem_type(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+        ];
+        let idx = select_vulkan_memory_type_index(0b11, Some(0b10), &types).unwrap();
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn vulkan_memory_type_selection_rejects_empty_intersection() {
+        let types = [
+            mem_type(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            mem_type(vk::MemoryPropertyFlags::HOST_VISIBLE),
+        ];
+        let err = select_vulkan_memory_type_index(0b01, Some(0b10), &types).unwrap_err();
+        assert!(err.contains("No compatible Vulkan memory type"));
+    }
+
+    #[test]
+    fn d3d11_shared_flags_strip_keyed_mutex_and_enable_nt_handle() {
+        let flags = d3d11_shared_texture_misc_flags(D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32);
+        assert_eq!(flags & (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32), 0);
+        assert_ne!(flags & (D3D11_RESOURCE_MISC_SHARED.0 as u32), 0);
+        assert_ne!(flags & (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32), 0);
+    }
+
+    #[test]
+    fn vk_image_usage_includes_sampled_for_input_and_color_attachment_for_output() {
+        let in_usage = vk_image_usage_for_d3d11(true);
+        assert!(in_usage.contains(vk::ImageUsageFlags::SAMPLED));
+        assert!(in_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC));
+        assert!(in_usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
+
+        let out_usage = vk_image_usage_for_d3d11(false);
+        assert!(out_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+        assert!(out_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC));
+        assert!(out_usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
+    }
+
+    #[test]
+    fn wait_result_interpreter_rejects_timeout_and_abandoned() {
+        assert!(interpret_wait_result(WAIT_OBJECT_0).is_ok());
+        assert!(interpret_wait_result(WAIT_TIMEOUT).is_err());
+        assert!(interpret_wait_result(WAIT_ABANDONED).is_err());
+    }
+
+    #[test]
+    fn d3d11_wgpu_interop_roundtrip_on_available_backends() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+
+        let mut d3d11_device: Option<ID3D11Device> = None;
+        let mut d3d11_context: Option<ID3D11DeviceContext> = None;
+        let hr = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d11_device),
+                None,
+                Some(&mut d3d11_context),
+            )
+        };
+        if hr.is_err() {
+            // Headless environment without hardware D3D11 adapter.
+            return;
+        }
+        let d3d11_device = d3d11_device.unwrap();
+        let d3d11_context = d3d11_context.unwrap();
+
+        let width = 64u32;
+        let height = 32u32;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut src_tex: Option<ID3D11Texture2D> = None;
+        let mut dst_tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            d3d11_device
+                .CreateTexture2D(&desc, None, Some(&mut src_tex))
+                .expect("CreateTexture2D src");
+            d3d11_device
+                .CreateTexture2D(&desc, None, Some(&mut dst_tex))
+                .expect("CreateTexture2D dst");
+        }
+        let src_tex = src_tex.unwrap();
+        let dst_tex = dst_tex.unwrap();
+
+        let mut staging_desc = desc;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.BindFlags = 0;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging_tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            d3d11_device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+                .expect("CreateTexture2D staging");
+        }
+        let staging_tex = staging_tex.unwrap();
+
+        let mut expected = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let off = ((y * width + x) * 4) as usize;
+                expected[off] = (x * 3) as u8;
+                expected[off + 1] = (y * 7) as u8;
+                expected[off + 2] = ((x + y) * 5) as u8;
+                expected[off + 3] = 255;
+            }
+        }
+        unsafe {
+            d3d11_context.UpdateSubresource(
+                &src_tex,
+                0,
+                None,
+                expected.as_ptr() as *const _,
+                width * 4,
+                0,
+            );
+            d3d11_context.Flush();
+        }
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        for backend_flag in [wgpu::Backends::VULKAN, wgpu::Backends::DX12] {
+            let adapters = pollster::block_on(instance.enumerate_adapters(backend_flag));
+            let Some(adapter) = adapters
+                .into_iter()
+                .find(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+            else {
+                continue;
+            };
+            let backend = adapter.get_info().backend;
+            let Ok((device, queue)) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            else {
+                continue;
+            };
+
+            let src_desc = crate::gpu::BufferDescription {
+                size: (width as usize, height as usize, (width * 4) as usize),
+                data: crate::gpu::BufferSource::DirectX11 {
+                    texture: src_tex.as_raw(),
+                    device: d3d11_device.as_raw(),
+                    device_context: d3d11_context.as_raw(),
+                },
+                ..Default::default()
+            };
+            let dst_desc = crate::gpu::BufferDescription {
+                size: (width as usize, height as usize, (width * 4) as usize),
+                data: crate::gpu::BufferSource::DirectX11 {
+                    texture: dst_tex.as_raw(),
+                    device: d3d11_device.as_raw(),
+                    device_context: d3d11_context.as_raw(),
+                },
+                ..Default::default()
+            };
+
+            let in_holder = crate::gpu::wgpu_interop::init_texture(
+                &device,
+                backend,
+                &src_desc,
+                wgpu::TextureFormat::Rgba8Unorm,
+                true,
+            )
+            .expect("init_texture input should succeed");
+            let out_holder = crate::gpu::wgpu_interop::init_texture(
+                &device,
+                backend,
+                &dst_desc,
+                wgpu::TextureFormat::Rgba8Unorm,
+                false,
+            )
+            .expect("init_texture output should succeed");
+
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("d3d11_interop_test_blit"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src_tex, vec2<i32>(i32(pos.x), i32(pos.y)), 0);
+}
+"#
+                    .into(),
+                ),
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("d3d11_interop_test_pipeline"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let in_view = in_holder
+                .wgpu_texture
+                .as_ref()
+                .unwrap()
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let out_view = out_holder
+                .wgpu_texture
+                .as_ref()
+                .unwrap()
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&in_view),
+                }],
+            });
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            crate::gpu::wgpu_interop::handle_input_texture(
+                &device,
+                &src_desc,
+                &queue,
+                &mut encoder,
+                &in_holder,
+                wgpu::TextureFormat::Rgba8Unorm,
+                width * 4,
+            )
+            .expect("handle_input_texture should succeed");
+
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &out_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&pipeline);
+                rpass.set_bind_group(0, &bind_group, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            let sub = queue.submit(Some(encoder.finish()));
+            crate::gpu::wgpu_interop::handle_output_texture_post(
+                &device,
+                &dst_desc,
+                &out_holder,
+                wgpu::TextureFormat::Rgba8Unorm,
+                sub,
+            )
+            .expect("handle_output_texture_post should succeed");
+
+            let mut actual = vec![0u8; expected.len()];
+            unsafe {
+                d3d11_context.CopyResource(&staging_tex, &dst_tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                d3d11_context
+                    .Map(&staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .expect("Map staging");
+                for y in 0..height as usize {
+                    let src_row = std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
+                        (width * 4) as usize,
+                    );
+                    actual[y * (width * 4) as usize..(y + 1) * (width * 4) as usize]
+                        .copy_from_slice(src_row);
+                }
+                d3d11_context.Unmap(&staging_tex, 0);
+            }
+            assert_eq!(actual, expected, "D3D11<->{backend:?} roundtrip pixel mismatch");
+
+            drop(in_holder);
+            drop(out_holder);
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
     }
 }

@@ -46,9 +46,11 @@ pub enum NativeTexture {
 
 #[derive(Default)]
 pub struct TextureHolder {
-    pub native_texture: Option<NativeTexture>,
+    // Drop wgpu resources before native_texture so GPU objects are released
+    // prior to tearing down any external backing allocations.
     pub wgpu_texture: Option<wgpu::Texture>,
     pub wgpu_buffer: Option<wgpu::Buffer>,
+    pub native_texture: Option<NativeTexture>,
 }
 
 pub fn init_texture(
@@ -57,7 +59,7 @@ pub fn init_texture(
     buf: &BufferDescription,
     format: wgpu::TextureFormat,
     is_in: bool,
-) -> TextureHolder {
+) -> Result<TextureHolder, String> {
     let usage = if is_in {
         wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
     } else {
@@ -79,17 +81,17 @@ pub fn init_texture(
     };
 
     match buf.data {
-        BufferSource::Cpu { .. } => TextureHolder {
+        BufferSource::Cpu { .. } => Ok(TextureHolder {
             wgpu_texture: Some(device.create_texture(&desc)),
             wgpu_buffer: None,
             native_texture: None,
-        },
+        }),
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         BufferSource::Metal { texture, .. } => {
             if backend != wgpu::Backend::Metal {
-                panic!("Unsupported backend!");
+                return Err(format!("Unsupported backend for Metal texture: {backend:?}"));
             }
-            TextureHolder {
+            Ok(TextureHolder {
                 wgpu_texture: Some(if buf.texture_copy {
                     device.create_texture(&desc)
                 } else {
@@ -104,12 +106,12 @@ pub fn init_texture(
                 }),
                 wgpu_buffer: None,
                 native_texture: None,
-            }
+            })
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         BufferSource::MetalBuffer { buffer, .. } => {
             if backend != wgpu::Backend::Metal {
-                panic!("Unsupported backend!");
+                return Err(format!("Unsupported backend for Metal buffer: {backend:?}"));
             }
 
             let use_buffer_directly = false;
@@ -121,7 +123,7 @@ pub fn init_texture(
                         wgpu::BufferUsages::COPY_DST
                     };
 
-                TextureHolder {
+                Ok(TextureHolder {
                     wgpu_texture: None,
                     wgpu_buffer: Some(create_buffer_from_metal(
                         &device,
@@ -130,7 +132,7 @@ pub fn init_texture(
                         usage,
                     )),
                     native_texture: None,
-                }
+                })
             } else {
                 let native_texture = if buf.texture_copy {
                     None
@@ -158,7 +160,7 @@ pub fn init_texture(
                         None
                     }
                 };
-                TextureHolder {
+                Ok(TextureHolder {
                     wgpu_texture: Some(if buf.texture_copy || native_texture.is_none() {
                         device.create_texture(&desc)
                     } else {
@@ -175,7 +177,7 @@ pub fn init_texture(
                     wgpu_buffer: None,
                     native_texture: native_texture
                         .map(|t| NativeTexture::Metal(SendableMetalTexture(t))),
-                }
+                })
             }
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -188,8 +190,8 @@ pub fn init_texture(
                             super::wgpu_interop_cuda::create_vk_buffer_backed_by_cuda_memory(
                                 &device, buf.size,
                             )
-                            .unwrap(); // TODO: unwrap
-                        TextureHolder {
+                            .map_err(|e| format!("CUDA Vulkan buffer interop failed: {e}"))?;
+                        Ok(TextureHolder {
                             wgpu_texture: None,
                             wgpu_buffer: Some(create_buffer_from_vk_buffer(
                                 &device,
@@ -198,14 +200,14 @@ pub fn init_texture(
                                 is_in,
                             )),
                             native_texture: Some(NativeTexture::Cuda(mem)),
-                        }
+                        })
                     } else {
                         let (image, mem) =
                             super::wgpu_interop_cuda::create_vk_image_backed_by_cuda_memory(
                                 &device, buf.size, format,
                             )
-                            .unwrap(); // TODO: unwrap
-                        TextureHolder {
+                            .map_err(|e| format!("CUDA Vulkan image interop failed: {e}"))?;
+                        Ok(TextureHolder {
                             wgpu_texture: Some(create_texture_from_vk_image(
                                 &device,
                                 image,
@@ -217,7 +219,7 @@ pub fn init_texture(
                             )),
                             wgpu_buffer: None,
                             native_texture: Some(NativeTexture::Cuda(mem)),
-                        }
+                        })
                     }
                 }
                 #[cfg(target_os = "windows")]
@@ -232,7 +234,8 @@ pub fn init_texture(
                         buf.size.1 * align(buf.size.2, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
                     };
                     let (dx12_texture, shared_handle, mut actual_size) =
-                        create_native_shared_buffer_dx12(device, size).unwrap(); // TODO: unwrap
+                        create_native_shared_buffer_dx12(device, size)
+                            .map_err(|e| format!("CUDA DX12 shared buffer creation failed: {e}"))?;
                     if use_buffer_directly {
                         actual_size = size;
                     }
@@ -257,12 +260,12 @@ pub fn init_texture(
                         );
 
                         let cuda_mem =
-                            import_external_d3d12_resource(shared_handle.0, actual_size as usize)
-                                .unwrap(); // TODO: unwrap
-
+                            import_external_d3d12_resource(shared_handle.0, actual_size as usize);
                         let _ = windows::Win32::Foundation::CloseHandle(shared_handle);
+                        let cuda_mem = cuda_mem
+                            .map_err(|e| format!("CUDA DX12 external memory import failed: {e}"))?;
 
-                        TextureHolder {
+                        Ok(TextureHolder {
                             wgpu_texture: if use_buffer_directly {
                                 None
                             } else {
@@ -270,13 +273,11 @@ pub fn init_texture(
                             },
                             wgpu_buffer: Some(wgpu_buffer),
                             native_texture: Some(NativeTexture::Cuda(cuda_mem)),
-                        }
+                        })
                     }
                 }
                 // TODO: Gl backend
-                _ => {
-                    panic!("Unsupported backend!");
-                }
+                _ => Err(format!("Unsupported backend for CUDA buffer: {backend:?}")),
             }
         }
         #[cfg(target_os = "windows")]
@@ -286,42 +287,64 @@ pub fn init_texture(
             device_context,
         } => {
             unsafe {
-                let d3d11_device = ID3D11Device::from_raw_borrowed(&d3d11_device).unwrap(); // TODO: unwrap
-                // let device_context = ID3D11DeviceContext::from_raw_borrowed(device_context);
-                let texture = ID3D11Texture2D::from_raw_borrowed(&texture).unwrap(); // TODO: unwrap
+                let d3d11_device = ID3D11Device::from_raw_borrowed(&d3d11_device)
+                    .ok_or_else(|| "DirectX11 interop received null ID3D11Device".to_string())?;
+                let texture = ID3D11Texture2D::from_raw_borrowed(&texture)
+                    .ok_or_else(|| "DirectX11 interop received null ID3D11Texture2D".to_string())?;
                 let mut desc11 = D3D11_TEXTURE2D_DESC::default();
                 texture.GetDesc(&mut desc11);
-                let conv_format = format_dxgi_to_wgpu(desc11.Format);
-                assert_eq!(format, conv_format);
-                assert_eq!(desc11.Width, buf.size.0 as u32);
-                assert_eq!(desc11.Height, buf.size.1 as u32);
+                let conv_format = try_format_dxgi_to_wgpu(desc11.Format).ok_or_else(|| {
+                    format!("Unsupported DirectX11 texture format: {:?}", desc11.Format)
+                })?;
+                if format != conv_format {
+                    return Err(format!(
+                        "DirectX11 texture format mismatch: expected {format:?}, got {conv_format:?} ({:?})",
+                        desc11.Format
+                    ));
+                }
+                if desc11.Width != buf.size.0 as u32 || desc11.Height != buf.size.1 as u32 {
+                    return Err(format!(
+                        "DirectX11 texture size mismatch: expected {}x{}, got {}x{}",
+                        buf.size.0, buf.size.1, desc11.Width, desc11.Height
+                    ));
+                }
 
                 match backend {
                     wgpu::Backend::Vulkan => {
-                        let (image, dx_tex) =
-                            create_vk_image_from_d3d11_texture(&device, d3d11_device, texture)
-                                .unwrap(); // TODO: unwrap
+                        let (image, memory, dx_tex) =
+                            create_vk_image_from_d3d11_texture(&device, d3d11_device, texture, is_in)
+                                .map_err(|e| format!("D3D11->Vulkan interop failed (is_in={is_in}): {e}"))?;
 
-                        TextureHolder {
-                            wgpu_texture: Some(create_texture_from_vk_image(
-                                &device,
-                                image,
-                                desc11.Width,
-                                desc11.Height,
-                                conv_format,
-                                is_in,
-                                true,
-                            )),
+                        let wgpu_texture = create_texture_from_vk_image_with_memory(
+                            &device,
+                            image,
+                            desc11.Width,
+                            desc11.Height,
+                            conv_format,
+                            is_in,
+                            true,
+                            wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
+                        )
+                        .inspect_err(|_| {
+                            if let Some(hdevice) = device.as_hal::<wgpu::hal::api::Vulkan>() {
+                                let raw_device = hdevice.raw_device();
+                                raw_device.destroy_image(image, None);
+                                raw_device.free_memory(memory, None);
+                            }
+                        })?;
+
+                        Ok(TextureHolder {
+                            wgpu_texture: Some(wgpu_texture),
                             wgpu_buffer: None,
                             native_texture: dx_tex.map(|x| NativeTexture::D3D11(x)),
-                        }
+                        })
                     }
                     wgpu::Backend::Dx12 => {
                         let (d3d12_resource, dx11_tex) =
                             create_dx12_resource_from_d3d11_texture(&device, d3d11_device, texture)
-                                .unwrap(); // TODO: unwrap
+                                .map_err(|e| format!("D3D11->DX12 interop failed (is_in={is_in}): {e}"))?;
 
-                        TextureHolder {
+                        Ok(TextureHolder {
                             wgpu_texture: Some(create_texture_from_dx12_resource(
                                 &device,
                                 d3d12_resource,
@@ -329,14 +352,9 @@ pub fn init_texture(
                             )),
                             wgpu_buffer: None,
                             native_texture: dx11_tex.map(|x| NativeTexture::D3D11(x)),
-                        }
+                        })
                     }
-                    /*wgpu::Backend::Gl => {
-                        // TODO
-                    },*/
-                    _ => {
-                        panic!("Unsupported backend!")
-                    }
+                    _ => Err(format!("Unsupported backend for DirectX11 interop: {backend:?}")),
                 }
             }
         }
@@ -350,7 +368,7 @@ pub fn init_texture(
             use ash::vk::Handle;
 
             match backend {
-                wgpu::Backend::Vulkan => TextureHolder {
+                wgpu::Backend::Vulkan => Ok(TextureHolder {
                     wgpu_texture: Some(if buf.texture_copy {
                         device.create_texture(&desc)
                     } else {
@@ -366,36 +384,11 @@ pub fn init_texture(
                     }),
                     wgpu_buffer: None,
                     native_texture: None,
-                },
-                /*wgpu::Backend::Dx12 => {
-                    let vk_image = vk::Image::from_raw(texture);
-                    let vk_device = vk::Device::from_raw(vk_device);
-                    let vk_instance = vk::Instance::from_raw(instance);
-                    let d3d12_resource = create_dx12_resource_from_vk_image(&device, vk_image.clone(), vk_device.clone(), vk_instance.clone()).unwrap(); // TODO: unwrap
-                    std::mem::forget(vk_image);
-                    std::mem::forget(vk_device);
-                    std::mem::forget(vk_instance);
-                    TextureHolder {
-                        wgpu_texture: Some(if buf.texture_copy {
-                            device.create_texture(&desc)
-                        } else {
-                            create_texture_from_dx12_resource(&device, d3d12_resource, &desc)
-                        }),
-                        wgpu_buffer: None,
-                        native_texture: None
-                    }
-                },*/
-                /*wgpu::Backend::Gl => {
-                    // TODO
-                },*/
-                _ => {
-                    panic!("Unsupported backend!")
-                }
+                }),
+                _ => Err(format!("Unsupported backend for Vulkan buffer: {backend:?}")),
             }
         }
-        _ => {
-            panic!("Unsupported buffer {:?}", buf.data);
-        }
+        _ => Err(format!("Unsupported buffer {:?}", buf.data)),
     }
 }
 
@@ -407,7 +400,7 @@ pub fn handle_input_texture(
     in_texture: &TextureHolder,
     format: wgpu::TextureFormat,
     padded_stride: u32,
-) -> Option<wgpu::Texture> {
+) -> Result<Option<wgpu::Texture>, String> {
     let mut temp_texture = None;
 
     let size = Extent3d {
@@ -437,11 +430,12 @@ pub fn handle_input_texture(
         } => {
             unsafe {
                 if let Some(NativeTexture::D3D11(i)) = &in_texture.native_texture {
-                    i.synchronized_copy_from(
-                        ID3D11DeviceContext::from_raw_borrowed(device_context).unwrap(),
-                        ID3D11Texture2D::from_raw_borrowed(texture).unwrap(),
-                    )
-                    .unwrap(); // TODO: unwrap
+                    let context = ID3D11DeviceContext::from_raw_borrowed(device_context)
+                        .ok_or_else(|| "DirectX11 input received null ID3D11DeviceContext".to_string())?;
+                    let tex = ID3D11Texture2D::from_raw_borrowed(texture)
+                        .ok_or_else(|| "DirectX11 input received null ID3D11Texture2D".to_string())?;
+                    i.synchronized_copy_from(context, tex)
+                        .map_err(|e| format!("DirectX11 input synchronized_copy_from failed: {e}"))?;
                 }
             }
         }
@@ -620,7 +614,7 @@ pub fn handle_input_texture(
         _ => {}
     }
 
-    temp_texture
+    Ok(temp_texture)
 }
 
 pub fn handle_output_texture(
@@ -823,7 +817,7 @@ pub fn handle_output_texture_post(
     out_texture: &TextureHolder,
     format: wgpu::TextureFormat,
     _sub_index: wgpu::SubmissionIndex,
-) {
+) -> Result<(), String> {
     match &buf.data {
         #[cfg(target_os = "windows")]
         BufferSource::DirectX11 {
@@ -831,19 +825,22 @@ pub fn handle_output_texture_post(
             device_context,
             ..
         } => {
-            let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            });
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .map_err(|e| format!("WGPU wait before DirectX11 output copy failed: {e:?}"))?;
 
             unsafe {
                 use windows::Win32::Graphics::Direct3D11::*;
                 if let Some(NativeTexture::D3D11(o)) = &out_texture.native_texture {
-                    o.synchronized_copy_to(
-                        ID3D11DeviceContext::from_raw_borrowed(device_context).unwrap(),
-                        ID3D11Texture2D::from_raw_borrowed(texture).unwrap(),
-                    )
-                    .unwrap(); // TODO: unwrap
+                    let context = ID3D11DeviceContext::from_raw_borrowed(device_context)
+                        .ok_or_else(|| "DirectX11 output received null ID3D11DeviceContext".to_string())?;
+                    let tex = ID3D11Texture2D::from_raw_borrowed(texture)
+                        .ok_or_else(|| "DirectX11 output received null ID3D11Texture2D".to_string())?;
+                    o.synchronized_copy_to(context, tex)
+                        .map_err(|e| format!("DirectX11 output synchronized_copy_to failed: {e}"))?;
                 }
             }
         }
@@ -888,4 +885,5 @@ pub fn handle_output_texture_post(
         }
         _ => {}
     }
+    Ok(())
 }
