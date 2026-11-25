@@ -340,20 +340,32 @@ impl<'a> VideoTranscoder<'a> {
 
         log::debug!("hw_device_type {:?}", params.hw_device_type);
         if let Some(hw_type) = params.hw_device_type {
-            unsafe {
-                if super::ffmpeg_hw::initialize_hwframes_context(
-                    encoder.as_mut_ptr(),
-                    frame.as_mut_ptr(),
-                    hw_type,
-                    pixel_format.into(),
-                    size,
-                    hw_upload_format.is_some(),
-                    params.options.get("hwaccel_device"),
-                )
-                .is_err()
-                {
-                    super::append_log("Failed to create encoder HW context.\n");
+            let hwaccel_device = params.options.get("hwaccel_device");
+            if should_attach_encoder_hw_device(
+                &codec_name,
+                hw_type,
+                hw_upload_format.is_some(),
+                hwaccel_device.is_some(),
+            ) {
+                unsafe {
+                    if super::ffmpeg_hw::initialize_hwframes_context(
+                        encoder.as_mut_ptr(),
+                        frame.as_mut_ptr(),
+                        hw_type,
+                        pixel_format.into(),
+                        size,
+                        hw_upload_format.is_some(),
+                        hwaccel_device,
+                    )
+                    .is_err()
+                    {
+                        super::append_log("Failed to create encoder HW context.\n");
+                    }
                 }
+            } else {
+                log::debug!(
+                    "Skipping shared hw_device_ctx for {codec_name} with software frames so AMF creates an isolated device context"
+                );
             }
         }
 
@@ -1041,6 +1053,32 @@ impl<'a> VideoTranscoder<'a> {
     }
 }
 
+pub(crate) fn should_attach_encoder_hw_device(
+    codec_name: &str,
+    hw_type: ffi::AVHWDeviceType,
+    init_hwframes: bool,
+    has_explicit_hwaccel_device: bool,
+) -> bool {
+    // AMD AMF derives its own AVAMFDeviceContext with a per-instance mutex, so
+    // attaching the shared global D3D11VA device across parallel exports lets
+    // concurrent AMF encoders drive the same ID3D11Device without mutual exclusion.
+    // When feeding software frames without an explicit hwaccel_device override,
+    // leaving hw_device_ctx unset lets FFmpeg's amfenc create an isolated AMF/D3D11
+    // device per encoder instance.
+    if !init_hwframes
+        && !has_explicit_hwaccel_device
+        && codec_name.ends_with("_amf")
+        && matches!(
+            hw_type,
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+                | ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_AMF
+        )
+    {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,5 +1391,67 @@ mod tests {
             classify_encoder_open_failure(&enosys(), "h264_nvenc", false, false),
             EncoderOpenFailure::PixelFormat
         );
+    }
+
+    #[test]
+    fn amf_software_frame_encoding_skips_shared_d3d11_device_context() {
+        for codec in ["h264_amf", "hevc_amf", "av1_amf"] {
+            assert!(
+                !should_attach_encoder_hw_device(
+                    codec,
+                    ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+                    false,
+                    false
+                ),
+                "{codec} with software frames must isolate its AMF D3D11 device"
+            );
+            assert!(
+                !should_attach_encoder_hw_device(
+                    codec,
+                    ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_AMF,
+                    false,
+                    false
+                ),
+                "{codec} with software frames must isolate its AMF device"
+            );
+            assert!(
+                should_attach_encoder_hw_device(
+                    codec,
+                    ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+                    true,
+                    false
+                ),
+                "{codec} with hardware frame upload must keep its hw_frames_ctx"
+            );
+            assert!(
+                should_attach_encoder_hw_device(
+                    codec,
+                    ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+                    false,
+                    true
+                ),
+                "{codec} with explicit hwaccel_device must preserve user device targeting"
+            );
+        }
+
+        // Non-AMF hardware encoders keep their existing behavior untouched.
+        assert!(should_attach_encoder_hw_device(
+            "hevc_nvenc",
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+            false,
+            false
+        ));
+        assert!(should_attach_encoder_hw_device(
+            "hevc_qsv",
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_QSV,
+            false,
+            false
+        ));
+        assert!(should_attach_encoder_hw_device(
+            "hevc_videotoolbox",
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+            false,
+            false
+        ));
     }
 }

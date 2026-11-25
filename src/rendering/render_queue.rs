@@ -2811,7 +2811,7 @@ impl RenderQueue {
         self.eta_model.estimate_remaining_ms(
             sync_frames,
             render_frames,
-            self.parallel_renders.max(1) as usize,
+            self.effective_parallel_renders(),
         )
     }
 
@@ -6011,8 +6011,19 @@ impl RenderQueue {
             }
         }
 
+        let max_parallel = self.effective_parallel_renders();
+        let requested_parallel = self.parallel_renders.max(1) as usize;
+        if max_parallel < requested_parallel {
+            ::log::info!(
+                target: "video.render",
+                "Capping parallel video renders from {} to {} for AMD integrated GPU AMF hardware encoding",
+                requested_parallel,
+                max_parallel
+            );
+        }
+
         loop {
-            if self.get_active_render_count() >= self.parallel_renders.max(1) as usize {
+            if self.get_active_render_count() >= max_parallel {
                 break;
             }
 
@@ -6401,6 +6412,35 @@ impl RenderQueue {
             .iter()
             .filter(|v| v.total_frames > 0 && v.status == JobStatus::Rendering)
             .count()
+    }
+    fn effective_parallel_renders(&self) -> usize {
+        let requested = self.parallel_renders.max(1) as usize;
+        let export_video = matches!(self.export_project, 0 | 4);
+        let is_amd_igpu = super::is_amd_integrated_gpu();
+        let has_amf_job = export_video
+            && is_amd_igpu
+            && self.queue.try_borrow().is_ok_and(|q| {
+                q.iter()
+                    .filter(|v| {
+                        v.total_frames > 0
+                            && matches!(v.status, JobStatus::Queued | JobStatus::Rendering)
+                    })
+                    .any(|v| {
+                        self.jobs.get(&v.job_id).is_some_and(|job| {
+                            super::codec_uses_amd_amf(
+                                &job.render_options.codec,
+                                job.render_options.use_gpu,
+                            )
+                        })
+                    })
+            });
+        super::effective_parallel_renders_for_amd_amf(
+            requested,
+            export_video,
+            cfg!(target_os = "windows"),
+            is_amd_igpu,
+            has_amf_job,
+        )
     }
     pub fn get_pending_count(&self) -> usize {
         self.queue

@@ -445,7 +445,7 @@ fn entry() {
         .stabilizer
         .initialize_processing_device(&saved_physical_id, &saved_list_name)
     {
-        rendering::set_gpu_type_from_name(&selected.display_name);
+        rendering::set_gpu_device_info(&selected.display_name, selected.device_type);
         engine.set_property(
             "defaultInitializedDevice".into(),
             QString::from(selected.list_name.clone()).into(),

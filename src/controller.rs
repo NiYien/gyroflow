@@ -5153,6 +5153,7 @@ impl Controller {
         let finished = util::qt_queued_callback(
             QPointer::from(self as &Self),
             |this, list: Vec<gyroflow_core::gpu::ProcessingDeviceInfo>| {
+                rendering::cache_gpu_device_types(&list);
                 // Cache first GPU descriptor for feedback meta (Phase 4).
                 // Submission's Meta::collect() reads this; without it gpu="?".
                 if let Some(first) = list.first() {

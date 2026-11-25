@@ -53,30 +53,126 @@ enum GpuType {
 }
 lazy_static::lazy_static! {
     static ref GPU_TYPE: RwLock<GpuType> = RwLock::new(GpuType::Unknown);
+    static ref GPU_DEVICE_TYPE: RwLock<gyroflow_core::gpu::ProcessingDeviceType> =
+        RwLock::new(gyroflow_core::gpu::ProcessingDeviceType::Unknown);
+    static ref GPU_DEVICE_TYPES_BY_NAME: RwLock<Vec<(String, String, gyroflow_core::gpu::ProcessingDeviceType)>> =
+        RwLock::new(Vec::new());
 }
+
+fn is_amd_gpu_name(lower: &str) -> bool {
+    lower.contains("amd")
+        || lower.contains("advanced micro devices")
+        || lower.contains("radeon")
+        || lower.starts_with("gfx9")
+        || lower.starts_with("gfx10")
+        || lower.starts_with("gfx11")
+        || lower.starts_with("gfx12")
+}
+
+fn infer_amd_integrated_from_name(lower: &str) -> bool {
+    if !is_amd_gpu_name(lower) {
+        return false;
+    }
+    let looks_discrete = lower.contains(" rx ")
+        || lower.contains("radeon rx")
+        || lower.contains("radeon pro")
+        || lower.contains("firepro")
+        || lower.contains("instinct")
+        || lower.contains("vega 56")
+        || lower.contains("vega 64");
+    if looks_discrete {
+        return false;
+    }
+    lower.contains("radeon(tm) graphics")
+        || lower.contains("radeon graphics")
+        || lower.contains("vega 3")
+        || lower.contains("vega 6")
+        || lower.contains("vega 7")
+        || lower.contains("vega 8")
+        || lower.contains("vega 10")
+        || lower.contains("vega 11")
+        || lower.contains("610m")
+        || lower.contains("660m")
+        || lower.contains("680m")
+        || lower.contains("740m")
+        || lower.contains("760m")
+        || lower.contains("780m")
+        || lower.contains("860m")
+        || lower.contains("880m")
+        || lower.contains("890m")
+}
+
+pub fn cache_gpu_device_types(devices: &[gyroflow_core::gpu::ProcessingDeviceInfo]) {
+    let mut cache = GPU_DEVICE_TYPES_BY_NAME.write();
+    *cache = devices
+        .iter()
+        .map(|d| {
+            (
+                d.list_name.to_ascii_lowercase(),
+                d.display_name.to_ascii_lowercase(),
+                d.device_type,
+            )
+        })
+        .collect();
+}
+
+pub fn set_gpu_device_info(name: &str, device_type: gyroflow_core::gpu::ProcessingDeviceType) {
+    set_gpu_type_from_name_with_device_type(name, Some(device_type));
+}
+
 pub fn set_gpu_type_from_name(name: &str) {
+    set_gpu_type_from_name_with_device_type(name, None);
+}
+
+fn set_gpu_type_from_name_with_device_type(
+    name: &str,
+    explicit_device_type: Option<gyroflow_core::gpu::ProcessingDeviceType>,
+) {
     if name.is_empty() {
         return;
     }
     ffmpeg_hw::clear_devices();
-    let name = name.to_ascii_lowercase();
-    if name.contains("nvidia") || name.contains("quadro") || name.contains("grid") {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nvidia") || lower.contains("quadro") || lower.contains("grid") {
         *GPU_TYPE.write() = GpuType::Nvidia;
-    } else if name.contains("amd") || name.contains("advanced micro devices") {
+    } else if is_amd_gpu_name(&lower) {
         *GPU_TYPE.write() = GpuType::Amd;
-    } else if name.contains("intel") && !name.contains("intel(r) core(tm)") {
+    } else if lower.contains("intel") && !lower.contains("intel(r) core(tm)") {
         *GPU_TYPE.write() = GpuType::Intel;
-    } else if name.contains("apple m") {
+    } else if lower.contains("apple m") {
         *GPU_TYPE.write() = GpuType::AppleSilicon;
-    } else if name.contains("adreno") {
+    } else if lower.contains("adreno") {
         *GPU_TYPE.write() = if cfg!(target_os = "android") {
             GpuType::Android
         } else {
             GpuType::WindowsArm
         };
     } else {
-        log::warn!("Unknown GPU {}", name);
+        log::warn!("Unknown GPU {}", lower);
     }
+
+    let resolved_device_type = explicit_device_type
+        .filter(|t| *t != gyroflow_core::gpu::ProcessingDeviceType::Unknown)
+        .or_else(|| {
+            let cache = GPU_DEVICE_TYPES_BY_NAME.read();
+            cache
+                .iter()
+                .find(|(list_name, display_name, dt)| {
+                    *dt != gyroflow_core::gpu::ProcessingDeviceType::Unknown
+                        && (lower == *list_name
+                            || lower == *display_name
+                            || lower.contains(display_name.as_str()))
+                })
+                .map(|(_, _, dt)| *dt)
+        })
+        .unwrap_or_else(|| {
+            if infer_amd_integrated_from_name(&lower) {
+                gyroflow_core::gpu::ProcessingDeviceType::Integrated
+            } else {
+                gyroflow_core::gpu::ProcessingDeviceType::Unknown
+            }
+        });
+    *GPU_DEVICE_TYPE.write() = resolved_device_type;
 
     let gpu_type = *GPU_TYPE.read();
     if gpu_type == GpuType::Nvidia {
@@ -100,14 +196,48 @@ pub fn set_gpu_type_from_name(name: &str) {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         #[cfg(target_os = "macos")]
-        if !name.contains("apple m") {
+        if !lower.contains("apple m") {
             // Disable GPU decoding on Intel macOS by default
             gyroflow_core::settings::set("gpudecode", false.into());
         }
         ffmpeg_hw::initialize_ctx(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX);
     }
 
-    ::log::debug!("GPU type: {:?}, from name: {}", gpu_type, name);
+    ::log::debug!(
+        "GPU type: {:?}, device_type: {:?}, from name: {}",
+        gpu_type,
+        resolved_device_type,
+        lower
+    );
+}
+
+pub fn is_amd_integrated_gpu() -> bool {
+    *GPU_TYPE.read() == GpuType::Amd
+        && *GPU_DEVICE_TYPE.read() == gyroflow_core::gpu::ProcessingDeviceType::Integrated
+}
+
+pub fn codec_uses_amd_amf(codec: &str, use_gpu: bool) -> bool {
+    use_gpu
+        && get_possible_encoders(codec, true)
+            .iter()
+            .any(|(name, hw)| *hw && name.ends_with("_amf"))
+}
+
+pub const AMD_IGPU_AMF_MAX_PARALLEL_RENDERS: usize = 2;
+
+pub fn effective_parallel_renders_for_amd_amf(
+    requested: usize,
+    export_video: bool,
+    is_windows: bool,
+    is_amd_igpu: bool,
+    has_amf_job: bool,
+) -> usize {
+    let base = requested.max(1);
+    if is_windows && export_video && is_amd_igpu && has_amf_job {
+        base.min(AMD_IGPU_AMF_MAX_PARALLEL_RENDERS)
+    } else {
+        base
+    }
 }
 
 /// Resolve the decoder `scale` string for a gyro-sync / batch-sync decode pass.
@@ -1792,5 +1922,35 @@ mod dng_tone_curve_tests {
             assert!(!apply_dng_tone_curve(&mut f, &curve), "{fmt:?} must be skipped");
             assert_eq!(f.data(0), &before[..], "{fmt:?} data must be unchanged");
         }
+    }
+
+    #[test]
+    fn amd_gpu_name_and_integrated_heuristics() {
+        assert!(is_amd_gpu_name("gfx1035"));
+        assert!(is_amd_gpu_name("amd radeon(tm) graphics"));
+        assert!(is_amd_gpu_name("radeon rx 7900 xtx"));
+        assert!(!is_amd_gpu_name("nvidia geforce rtx 4060 ti"));
+
+        assert!(infer_amd_integrated_from_name("amd radeon(tm) graphics"));
+        assert!(infer_amd_integrated_from_name("amd radeon 780m graphics"));
+        assert!(!infer_amd_integrated_from_name("amd radeon rx 7900 xtx"));
+        assert!(!infer_amd_integrated_from_name("amd radeon pro w6800"));
+        assert!(!infer_amd_integrated_from_name("nvidia geforce rtx 4060 ti"));
+    }
+
+    #[test]
+    fn amd_igpu_amf_parallel_render_cap_is_strictly_scoped() {
+        // Capped to 2 only on Windows + video export + AMD iGPU + AMF hardware encode.
+        assert_eq!(effective_parallel_renders_for_amd_amf(3, true, true, true, true), 2);
+        assert_eq!(effective_parallel_renders_for_amd_amf(4, true, true, true, true), 2);
+        assert_eq!(effective_parallel_renders_for_amd_amf(2, true, true, true, true), 2);
+        assert_eq!(effective_parallel_renders_for_amd_amf(1, true, true, true, true), 1);
+
+        // Uncapped for non-AMD iGPU (NVIDIA / Intel / discrete AMD), CPU/non-AMF codec,
+        // project-only export, or non-Windows platforms.
+        assert_eq!(effective_parallel_renders_for_amd_amf(3, true, true, false, true), 3);
+        assert_eq!(effective_parallel_renders_for_amd_amf(3, true, true, true, false), 3);
+        assert_eq!(effective_parallel_renders_for_amd_amf(3, false, true, true, true), 3);
+        assert_eq!(effective_parallel_renders_for_amd_amf(3, true, false, true, true), 3);
     }
 }
