@@ -25,6 +25,8 @@ Item {
     property alias pressed: ma.pressed;
     property alias inner: inner;
     property alias chart: chart;
+    readonly property bool quaternionAxes: chart.viewMode === 3;
+    readonly property bool xyzAxes: quaternionAxes || (chart.viewMode === 0 && chart.usesImuAxes);
 
     property bool fullScreen: false;
 
@@ -257,10 +259,10 @@ Item {
         x: 3 * dpiScale;
         y: 50 * dpiScale;
         spacing: 3 * dpiScale;
-        TimelineAxisButton { id: a0; text: "X"; onCheckedChanged: chart.setAxisVisible(0, checked); checked: chart.getAxisVisible(0); }
-        TimelineAxisButton { id: a1; text: "Y"; onCheckedChanged: chart.setAxisVisible(1, checked); checked: chart.getAxisVisible(1); }
-        TimelineAxisButton { id: a2; text: "Z"; onCheckedChanged: chart.setAxisVisible(2, checked); checked: chart.getAxisVisible(2); }
-        TimelineAxisButton { id: a3; text: "W"; onCheckedChanged: chart.setAxisVisible(3, checked); checked: chart.getAxisVisible(3); }
+        TimelineAxisButton { id: a0; text: root.xyzAxes ? "X" : "Y"; tooltip: root.xyzAxes ? "X" : qsTr("Yaw axis"); onCheckedChanged: chart.setAxisVisible(0, checked); checked: chart.getAxisVisible(0); }
+        TimelineAxisButton { id: a1; text: root.xyzAxes ? "Y" : "P"; tooltip: root.xyzAxes ? "Y" : qsTr("Pitch axis"); onCheckedChanged: chart.setAxisVisible(1, checked); checked: chart.getAxisVisible(1); }
+        TimelineAxisButton { id: a2; text: root.xyzAxes ? "Z" : "R"; tooltip: root.xyzAxes ? "Z" : qsTr("Roll axis"); onCheckedChanged: chart.setAxisVisible(2, checked); checked: chart.getAxisVisible(2); }
+        TimelineAxisButton { id: a3; text: "W"; tooltip: qsTr("Angle"); visible: root.quaternionAxes; onCheckedChanged: chart.setAxisVisible(3, checked); checked: chart.getAxisVisible(3); }
         TimelineAxisButton { id: a8; text: "Z"; onCheckedChanged: chart.setAxisVisible(8, checked); checked: chart.getAxisVisible(8); tooltip: qsTr("Zooming"); }
         TimelineAxisButton {
             id: a10;
@@ -280,10 +282,10 @@ Item {
         anchors.rightMargin: 3 * dpiScale;
         y: 50 * dpiScale;
         spacing: 3 * dpiScale;
-        TimelineAxisButton { id: a4; text: "X"; onCheckedChanged: chart.setAxisVisible(4, checked); checked: chart.getAxisVisible(4); }
-        TimelineAxisButton { id: a5; text: "Y"; onCheckedChanged: chart.setAxisVisible(5, checked); checked: chart.getAxisVisible(5); }
-        TimelineAxisButton { id: a6; text: "Z"; onCheckedChanged: chart.setAxisVisible(6, checked); checked: chart.getAxisVisible(6); }
-        TimelineAxisButton { id: a7; text: "W"; onCheckedChanged: chart.setAxisVisible(7, checked); checked: chart.getAxisVisible(7); }
+        TimelineAxisButton { id: a4; text: a0.text; tooltip: a0.tooltip; onCheckedChanged: chart.setAxisVisible(4, checked); checked: chart.getAxisVisible(4); }
+        TimelineAxisButton { id: a5; text: a1.text; tooltip: a1.tooltip; onCheckedChanged: chart.setAxisVisible(5, checked); checked: chart.getAxisVisible(5); }
+        TimelineAxisButton { id: a6; text: a2.text; tooltip: a2.tooltip; onCheckedChanged: chart.setAxisVisible(6, checked); checked: chart.getAxisVisible(6); }
+        TimelineAxisButton { id: a7; text: a3.text; tooltip: a3.tooltip; visible: root.quaternionAxes; onCheckedChanged: chart.setAxisVisible(7, checked); checked: chart.getAxisVisible(7); }
         TimelineAxisButton { id: a9; text: "S"; onCheckedChanged: chart.setAxisVisible(9, checked); checked: chart.getAxisVisible(9); tooltip: qsTr("Sync points debug layer"); }
     }
 
@@ -312,35 +314,6 @@ Item {
                 anchors.bottomMargin: (root.fullScreen || window.isMobileLayout? 0 : 5) * dpiScale;
                 opacity: root.trimActive? 0.9 : 1.0;
                 theme: style;
-                onViewModeChanged: {
-                    switch (viewMode) {
-                        case 0: // Gyroscope
-                        case 1: // Accelerometer
-                        case 2: // Magnetometer
-                            a3.visible = false;
-                            a7.visible = false;
-                            a0.text = "Y"; a0.tooltip = qsTr("Yaw axis");
-                            a1.text = "P"; a1.tooltip = qsTr("Pitch axis");
-                            a2.text = "R"; a2.tooltip = qsTr("Roll axis");
-                            a4.text = "Y"; a4.tooltip = qsTr("Yaw axis");
-                            a5.text = "P"; a5.tooltip = qsTr("Pitch axis");
-                            a6.text = "R"; a6.tooltip = qsTr("Roll axis");
-                        break;
-                        case 3: // Quaternions
-                            a3.visible = true;
-                            a7.visible = true;
-                            a0.text = "X"; a0.tooltip = "X";
-                            a1.text = "Y"; a1.tooltip = "Y";
-                            a2.text = "Z"; a2.tooltip = "Z";
-                            a3.text = "W"; a3.tooltip = qsTr("Angle");
-                            a4.text = "X"; a4.tooltip = "X";
-                            a5.text = "Y"; a5.tooltip = "Y";
-                            a6.text = "Z"; a6.tooltip = "Z";
-                            a7.text = "W"; a7.tooltip = qsTr("Angle");
-                        break;
-                    }
-                }
-                Component.onCompleted: viewModeChanged();
                 onAxisVisibleChanged: {
                     a0.checked = chart.getAxisVisible(0);
                     a1.checked = chart.getAxisVisible(1);

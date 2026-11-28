@@ -65,8 +65,10 @@ pub struct TimelineGyroChart {
     getAxisVisible: qt_method!(fn(&self, a: usize) -> bool),
     axisVisibleChanged: qt_signal!(),
     viewModeChanged: qt_signal!(),
+    usesImuAxesChanged: qt_signal!(),
 
     viewMode: qt_property!(u32; WRITE setViewMode NOTIFY viewModeChanged),
+    usesImuAxes: qt_property!(bool; NOTIFY usesImuAxesChanged),
 
     series: [Series; SERIES_COUNT],
 
@@ -86,7 +88,6 @@ pub struct TimelineGyroChart {
     focal_lengths: Vec<ChartData<1>>,
     smoothed_focal_lengths: Vec<ChartData<1>>,
 
-    gyro_max: Option<f64>,
     duration_ms: f64,
 }
 
@@ -374,18 +375,11 @@ impl TimelineGyroChart {
 
     pub fn setSyncResults(&mut self, data: &BTreeMap<i64, TimeIMU>) {
         if self.viewMode == 0 {
-            self.sync_results = Vec::with_capacity(data.len());
-
-            for (k, x) in data {
-                if let Some(g) = x.gyro.as_ref() {
-                    self.sync_results.push(ChartData {
-                        timestamp_us: *k,
-                        values: [g[0], g[1], g[2]],
-                    });
-                }
-            }
-            self.org_sync_results = self.sync_results.clone();
-            Self::normalize_height(&mut self.sync_results, self.gyro_max);
+            self.org_sync_results.clear();
+            self.org_sync_results
+                .extend(data.iter().filter_map(|(&timestamp_us, imu)| {
+                    imu.gyro.map(|values| ChartData { timestamp_us, values })
+                }));
         }
     }
 
@@ -420,7 +414,7 @@ impl TimelineGyroChart {
             self.smoothed_quats.clear();
             self.sync_points = gyro.get_offsets_plus_linear();
 
-            {
+            let camera_to_imu = {
                 let file_metadata = gyro.file_metadata.read();
                 let raw_imu = gyro.raw_imu(&file_metadata);
                 let imu_len = raw_imu.len();
@@ -466,7 +460,13 @@ impl TimelineGyroChart {
                         }
                     }
                 }
-            }
+                if self.gyro.is_empty() {
+                    None
+                } else {
+                    gyro.effective_imu_rotation(&file_metadata)
+                        .map(|rotation| rotation.inverse())
+                }
+            };
 
             if self.viewMode == 3 {
                 self.quats = Vec::with_capacity(gyro.quaternions.len());
@@ -499,7 +499,20 @@ impl TimelineGyroChart {
 
             match self.viewMode {
                 0 => {
-                    self.gyro_max = Self::normalize_height(&mut self.gyro, None);
+                    self.sync_results.clone_from(&self.org_sync_results);
+                    if let Some(rotation) = camera_to_imu {
+                        // Both series arrive in camera axes. Undo only the mounting rotation for display.
+                        for sample in self.gyro.iter_mut().chain(&mut self.sync_results) {
+                            sample.values = rotation.transform_vector(&sample.values.into()).into();
+                        }
+                    }
+                    let gyro_max = Self::normalize_height(&mut self.gyro, None);
+                    Self::normalize_height(&mut self.sync_results, gyro_max);
+                    let uses_imu_axes = camera_to_imu.is_some();
+                    if self.usesImuAxes != uses_imu_axes {
+                        self.usesImuAxes = uses_imu_axes;
+                        self.usesImuAxesChanged();
+                    }
                 }
                 1 => {
                     Self::normalize_height(&mut self.accl, None);
@@ -513,9 +526,6 @@ impl TimelineGyroChart {
                 }
                 _ => {}
             }
-
-            self.sync_results = self.org_sync_results.clone();
-            Self::normalize_height(&mut self.sync_results, self.gyro_max);
         }
         if series.is_empty() || series == "8" {
             let fps = params.get_scaled_fps();
@@ -694,6 +704,59 @@ impl TimelineGyroChart {
             }
         }
         if max > 0.0 { Some(max) } else { None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_gyro_displays_both_rates_in_device_axes() {
+        let mut gyro = GyroSource::default();
+        gyro.duration_ms = 20.0;
+        gyro.integration_method = 0;
+        gyro.file_metadata.write().raw_imu = vec![TimeIMU {
+            timestamp_ms: 10.0,
+            gyro: Some([2.0, 3.0, 4.0]),
+            accl: None,
+            magn: None,
+        }];
+        let estimated = BTreeMap::from([(
+            10_000,
+            TimeIMU {
+                timestamp_ms: 10.0,
+                gyro: Some([8.0, 6.0, -4.0]),
+                accl: None,
+                magn: None,
+            },
+        )]);
+        let mut chart = TimelineGyroChart::default();
+        chart.setSyncResults(&estimated);
+        let params = StabilizationParams::default();
+        let keyframes = KeyframeManager::default();
+
+        for (pitch, keep_video_gyro, uses_imu_axes, expected_estimate) in [
+            (0.0, false, false, [2.0, 1.5, -1.0]),
+            (90.0, false, true, [1.0, 1.5, 2.0]),
+            (0.0, false, false, [2.0, 1.5, -1.0]),
+            (90.0, true, false, [2.0, 1.5, -1.0]),
+        ] {
+            gyro.imu_transforms.set_imu_rotation(pitch, 0.0, 0.0);
+            gyro.file_metadata.write().keep_video_gyro = keep_video_gyro;
+            gyro.apply_transforms();
+            chart.setFromGyroSource(&gyro, &params, &keyframes, "");
+
+            assert_eq!(chart.usesImuAxes, uses_imu_axes);
+            for (axis, (measured, estimated)) in [0.5, 0.75, 1.0]
+                .into_iter()
+                .zip(expected_estimate)
+                .enumerate()
+            {
+                assert!((chart.series[SERIES_X + axis].data[&10_000] - measured).abs() < 1e-12);
+                assert!((chart.series[SERIES_SYNC_X + axis].data[&10_000] - estimated).abs() < 1e-12);
+            }
+        }
     }
 }
 

@@ -308,16 +308,24 @@ MenuItem {
 
     // ── Custom rotation angles (visible only in custom mode) ──
     Flow {
+        id: customAngles;
+        readonly property real fieldWidth: Math.ceil(angleMetrics.advanceWidth + pitchField.leftPadding + pitchField.rightPadding);
         width: parent.width;
         spacing: 5 * dpiScale;
         visible: root.currentMode === "custom";
+
+        TextMetrics {
+            id: angleMetrics;
+            font: pitchField.font;
+            text: Number(pitchField.from).toLocaleString(Qt.locale(), "f", pitchField.precision) + pitchField.unit;
+        }
 
         Label {
             position: Label.LeftPosition;
             text: qsTr("Pitch");
             mobileStacked: true;
             width: root.mobileStyle ? parent.width : undefined;
-            inner.width: root.mobileStyle ? parent.width : 50 * dpiScale;
+            inner.width: root.mobileStyle ? parent.width : customAngles.fieldWidth;
             spacing: 5 * dpiScale;
             NumberField {
                 id: pitchField;
@@ -325,7 +333,7 @@ MenuItem {
                 precision: 1;
                 from: -360;
                 to: 360;
-                width: root.mobileStyle ? parent.width : 50 * dpiScale;
+                width: parent.width;
                 // No `value:` binding on purpose — NumberField.updateValue()
                 // assigns to `value` during its own construction, which would
                 // drop the binding before restoreSettings() could ever push
@@ -342,7 +350,7 @@ MenuItem {
             text: qsTr("Roll");
             mobileStacked: true;
             width: root.mobileStyle ? parent.width : undefined;
-            inner.width: root.mobileStyle ? parent.width : 50 * dpiScale;
+            inner.width: root.mobileStyle ? parent.width : customAngles.fieldWidth;
             spacing: 5 * dpiScale;
             NumberField {
                 id: rollField;
@@ -350,7 +358,7 @@ MenuItem {
                 precision: 1;
                 from: -360;
                 to: 360;
-                width: root.mobileStyle ? parent.width : 50 * dpiScale;
+                width: parent.width;
                 // See pitchField: the field itself is the source of truth.
                 onValueChanged: {
                     if (root._programmaticWrite) return;
@@ -364,7 +372,7 @@ MenuItem {
             text: qsTr("Yaw");
             mobileStacked: true;
             width: root.mobileStyle ? parent.width : undefined;
-            inner.width: root.mobileStyle ? parent.width : 50 * dpiScale;
+            inner.width: root.mobileStyle ? parent.width : customAngles.fieldWidth;
             spacing: 5 * dpiScale;
             NumberField {
                 id: yawField;
@@ -372,7 +380,7 @@ MenuItem {
                 precision: 1;
                 from: -360;
                 to: 360;
-                width: root.mobileStyle ? parent.width : 50 * dpiScale;
+                width: parent.width;
                 // See pitchField: the field itself is the source of truth.
                 onValueChanged: {
                     if (root._programmaticWrite) return;

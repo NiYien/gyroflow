@@ -2030,19 +2030,16 @@ impl GyroSource {
         }
     }
 
-    /// Return the transforms that are effective for the currently loaded motion
-    /// source while leaving the configured mounting angles untouched for project
-    /// serialization and UI readback.
-    fn effective_imu_transforms(&self, keep_video_gyro: bool) -> IMUTransforms {
+    pub fn effective_imu_rotation(&self, metadata: &FileMetadata) -> Option<Rotation3<f64>> {
+        // Trusted built-in gyro is already in the camera frame.
+        self.imu_transforms
+            .imu_rotation
+            .filter(|_| !metadata.keep_video_gyro)
+    }
+
+    fn effective_imu_transforms(&self, metadata: &FileMetadata) -> IMUTransforms {
         let mut transforms = self.imu_transforms.clone();
-        if keep_video_gyro {
-            // Trusted camera-built-in motion is already expressed in the camera
-            // frame. The configured mounting rotation describes the external
-            // NiYien device, so only that matrix is suppressed. Parser-provided
-            // orientation, independent accelerometer rotation, bias and filters
-            // remain effective.
-            transforms.imu_rotation = None;
-        }
+        transforms.imu_rotation = self.effective_imu_rotation(metadata);
         transforms
     }
 
@@ -2120,9 +2117,7 @@ impl GyroSource {
                         log::error!("Filter error {:?}", e);
                     }
                 }
-                let effective_transforms =
-                    self.effective_imu_transforms(file_metadata.keep_video_gyro);
-                if let Some(rot) = effective_transforms.imu_rotation {
+                if let Some(rot) = self.effective_imu_rotation(&file_metadata) {
                     for (_ts, q) in &mut self.quaternions {
                         *q = rot * *q;
                     }
@@ -2603,7 +2598,7 @@ impl GyroSource {
 
     pub fn apply_transforms(&mut self) {
         let file_metadata = self.file_metadata.read();
-        let effective_transforms = self.effective_imu_transforms(file_metadata.keep_video_gyro);
+        let effective_transforms = self.effective_imu_transforms(&file_metadata);
 
         if effective_transforms.has_any() {
             self.raw_imu = file_metadata.raw_imu.clone();
