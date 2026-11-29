@@ -359,6 +359,31 @@ pub(crate) fn reset_timing_accumulators_for_test() {
     crate::log_throttle::reset_for_test();
 }
 
+fn run_wgpu_undistort(
+    wgpu: &wgpu::WgpuWrapper,
+    buffers: &mut Buffers,
+    itm: &FrameTransform,
+    drawing_buffer: &[u8],
+) -> Result<(), GyroflowCoreError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wgpu.undistort_image(buffers, itm, drawing_buffer)
+    })) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(GyroflowCoreError::Unknown),
+        Err(panic) => {
+            let msg = if let Some(s) = panic.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = panic.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                format!("{panic:?}")
+            };
+            log::error!(target: "gpu", "wgpu undistort_image panicked: {msg}");
+            Err(GyroflowCoreError::Unknown)
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Stabilization {
     pub stab_data: BTreeMap<i64, FrameTransform>,
@@ -911,6 +936,38 @@ impl Stabilization {
     }
 
     pub fn update_device(&mut self, i: isize, buffers: &Buffers) -> bool {
+        if i >= 0
+            && self.share_wgpu_instances
+            && self.pending_gpu_drop.is_empty()
+            && self.wgpu.is_none()
+            && matches!(self.initialized_backend, BackendType::Wgpu(_))
+        {
+            #[cfg(feature = "use-opencl")]
+            let no_cl = self.cl.is_none();
+            #[cfg(not(feature = "use-opencl"))]
+            let no_cl = true;
+            if no_cl {
+                let gpu_list = GPU_LIST.read();
+                if let Some(name) = gpu_list.get(i as usize) {
+                    if name.starts_with("[wgpu]") {
+                        let first_ind = gpu_list
+                            .iter()
+                            .position(|m| m.starts_with("[wgpu]"))
+                            .unwrap_or(0);
+                        let wgpu_ind = i - first_ind as isize;
+                        if wgpu_ind >= 0
+                            && wgpu::WgpuWrapper::current_device_index() == wgpu_ind as usize
+                        {
+                            // Keep `stab_data` and thread-local WGPU caches intact when
+                            // multiple render threads keep selecting the same WGPU adapter.
+                            self.next_backend = Some("wgpu");
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Reset backend state and Drop the previous GPU wrappers INLINE on this
         // thread. `update_device` runs inside the per-frame processing path
         // (`ensure_ready_for_processing` -> `process_pixels`, call sites below at
@@ -1383,9 +1440,7 @@ impl Stabilization {
                         return CACHED_WGPU.with(|x| {
                             let mut cached = x.0.borrow_mut();
                             if let Some(wgpu) = cached.get(&hash) {
-                                if !wgpu.undistort_image(buffers, &itm, drawing_buffer) {
-                                    return Err(GyroflowCoreError::Unknown);
-                                }
+                                run_wgpu_undistort(wgpu, buffers, itm, drawing_buffer)?;
                                 ret.backend = "wgpu";
                                 Ok(ret)
                             } else {
@@ -1402,9 +1457,7 @@ impl Stabilization {
                     }
                 } else {
                     if let Some(ref wgpu) = self.wgpu {
-                        if !wgpu.undistort_image(buffers, &itm, drawing_buffer) {
-                            return Err(GyroflowCoreError::Unknown);
-                        }
+                        run_wgpu_undistort(wgpu, buffers, itm, drawing_buffer)?;
                         ret.backend = "wgpu";
                         return Ok(ret);
                     } else {
@@ -1540,5 +1593,44 @@ mod timing_probe_tests {
             let output = command.output().unwrap();
             assert!(output.status.success(), "{mode}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         }
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn update_device_reuses_same_wgpu_adapter_without_clearing_stab_data() {
+        struct GpuListRestore(Vec<String>);
+        impl Drop for GpuListRestore {
+            fn drop(&mut self) {
+                *GPU_LIST.write() = std::mem::take(&mut self.0);
+            }
+        }
+
+        let current_wgpu = wgpu::WgpuWrapper::current_device_index();
+        let prev = std::mem::take(&mut *GPU_LIST.write());
+        let _restore = GpuListRestore(prev);
+
+        let mut list = vec!["[OpenCL] Mock: OpenCL 1.2".to_string()];
+        for idx in 0..=current_wgpu {
+            list.push(format!("[wgpu] MockAdapter{idx} (Vulkan)"));
+        }
+        let target_idx = 1 + current_wgpu;
+        *GPU_LIST.write() = list;
+
+        let mut stab = Stabilization::default();
+        stab.share_wgpu_instances = true;
+        stab.initialized_backend = BackendType::Wgpu(12345);
+        stab.stab_data.insert(
+            1000,
+            FrameTransform::at_timestamp(&stab.compute_params, 1.0, 0),
+        );
+        let buffers = Buffers {
+            input: Default::default(),
+            output: Default::default(),
+        };
+
+        assert!(stab.update_device(target_idx as isize, &buffers));
+        assert!(stab.stab_data.contains_key(&1000));
+        assert_eq!(stab.next_backend, Some("wgpu"));
+        assert!(matches!(stab.initialized_backend, BackendType::Wgpu(12345)));
     }
 }

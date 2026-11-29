@@ -120,10 +120,53 @@ pub(crate) fn select_vulkan_memory_type_index(
     ))
 }
 
+pub fn d3d11_context_mutex() -> &'static parking_lot::Mutex<()> {
+    static LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| parking_lot::Mutex::new(()))
+}
+
+struct D3D11ContextGuard {
+    multithread: Option<ID3D11Multithread>,
+    _lock: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl D3D11ContextGuard {
+    /// Serializes immediate-context calls within the plugin and enables D3D11's
+    /// driver-level multithread critical section so concurrent host/ANGLE threads
+    /// sharing the same `ID3D11DeviceContext` stay protected.
+    fn enter(context: &ID3D11DeviceContext) -> Self {
+        let lock = d3d11_context_mutex().lock();
+        let multithread = context.cast::<ID3D11Multithread>().ok();
+        if let Some(ref mt) = multithread {
+            unsafe {
+                if !mt.GetMultithreadProtected().as_bool() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                mt.Enter();
+            }
+        }
+        Self {
+            multithread,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for D3D11ContextGuard {
+    fn drop(&mut self) {
+        if let Some(ref mt) = self.multithread {
+            unsafe {
+                mt.Leave();
+            }
+        }
+    }
+}
+
 pub struct DirectX11Fence {
     fence: ID3D11Fence,
     event: HANDLE,
     fence_value: std::sync::atomic::AtomicU64,
+    sync_lock: parking_lot::Mutex<()>,
 }
 unsafe impl Send for DirectX11Fence {}
 impl DirectX11Fence {
@@ -144,18 +187,50 @@ impl DirectX11Fence {
                 fence,
                 event,
                 fence_value: Default::default(),
+                sync_lock: parking_lot::Mutex::new(()),
             })
         }
     }
-    pub fn synchronize(&self, context: &ID3D11DeviceContext) -> windows::core::Result<()> {
+
+    pub fn copy_and_synchronize(
+        &self,
+        context: &ID3D11DeviceContext,
+        dst: &ID3D11Texture2D,
+        src: &ID3D11Texture2D,
+    ) -> windows::core::Result<()> {
+        let _fence_guard = self.sync_lock.lock();
         let context4 = context.cast::<ID3D11DeviceContext4>()?;
         let v = self
             .fence_value
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         unsafe {
-            context4.Signal(&self.fence, v)?;
-            context.Flush();
+            {
+                let _ctx_guard = D3D11ContextGuard::enter(context);
+                context.CopyResource(dst, src);
+                context4.Signal(&self.fence, v)?;
+                context.Flush();
+            }
+            // Wait outside the D3D11 context critical section so blocked waits
+            // never stall ANGLE or other D3D11 callers on the shared device.
+            self.fence.SetEventOnCompletion(v, self.event)?;
+            interpret_wait_result(WaitForSingleObject(self.event, 5000))
+        }
+    }
+
+    pub fn synchronize(&self, context: &ID3D11DeviceContext) -> windows::core::Result<()> {
+        let _fence_guard = self.sync_lock.lock();
+        let context4 = context.cast::<ID3D11DeviceContext4>()?;
+        let v = self
+            .fence_value
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        unsafe {
+            {
+                let _ctx_guard = D3D11ContextGuard::enter(context);
+                context4.Signal(&self.fence, v)?;
+                context.Flush();
+            }
             self.fence.SetEventOnCompletion(v, self.event)?;
             interpret_wait_result(WaitForSingleObject(self.event, 5000))
         }
@@ -197,13 +272,12 @@ impl DirectX11SharedTexture {
         texture: &ID3D11Texture2D,
         from: bool,
     ) -> windows::core::Result<()> {
-        unsafe {
-            if from {
-                context.CopyResource(&self.intermediate_texture, texture);
-            } else {
-                context.CopyResource(texture, &self.intermediate_texture);
-            }
-            self.fence.synchronize(context)
+        if from {
+            self.fence
+                .copy_and_synchronize(context, &self.intermediate_texture, texture)
+        } else {
+            self.fence
+                .copy_and_synchronize(context, texture, &self.intermediate_texture)
         }
     }
 }
@@ -1113,6 +1187,370 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
             drop(in_holder);
             drop(out_holder);
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
+    }
+
+    #[test]
+    fn d3d11_context_guard_enables_multithread_protection() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+
+        let mut d3d11_device: Option<ID3D11Device> = None;
+        let mut d3d11_context: Option<ID3D11DeviceContext> = None;
+        let hr = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d11_device),
+                None,
+                Some(&mut d3d11_context),
+            )
+        };
+        if hr.is_err() {
+            return;
+        }
+        let _d3d11_device = d3d11_device.unwrap();
+        let d3d11_context = d3d11_context.unwrap();
+        let mt = d3d11_context
+            .cast::<ID3D11Multithread>()
+            .expect("D3D11 immediate context must expose ID3D11Multithread");
+
+        {
+            let _guard = D3D11ContextGuard::enter(&d3d11_context);
+            assert!(unsafe { mt.GetMultithreadProtected().as_bool() });
+        }
+        assert!(unsafe { mt.GetMultithreadProtected().as_bool() });
+    }
+
+    #[test]
+    fn d3d11_wgpu_interop_parallel_threads_on_shared_context() {
+        use std::sync::{Arc, Barrier};
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+
+        struct SharedD3D11(ID3D11Device, ID3D11DeviceContext);
+        unsafe impl Send for SharedD3D11 {}
+        unsafe impl Sync for SharedD3D11 {}
+
+        let mut d3d11_device: Option<ID3D11Device> = None;
+        let mut d3d11_context: Option<ID3D11DeviceContext> = None;
+        let hr = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d11_device),
+                None,
+                Some(&mut d3d11_context),
+            )
+        };
+        if hr.is_err() {
+            return;
+        }
+        let shared_d3d11 = Arc::new(SharedD3D11(
+            d3d11_device.unwrap(),
+            d3d11_context.unwrap(),
+        ));
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        for backend_flag in [wgpu::Backends::VULKAN, wgpu::Backends::DX12] {
+            let adapters = pollster::block_on(instance.enumerate_adapters(backend_flag));
+            let Some(adapter) = adapters
+                .into_iter()
+                .find(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+            else {
+                continue;
+            };
+            let backend = adapter.get_info().backend;
+            let Ok((device, queue)) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            else {
+                continue;
+            };
+
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("d3d11_parallel_test_blit"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src_tex, vec2<i32>(i32(pos.x), i32(pos.y)), 0);
+}
+"#
+                    .into(),
+                ),
+            });
+            let pipeline = Arc::new(device.create_render_pipeline(
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("d3d11_parallel_test_pipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                },
+            ));
+
+            const THREADS: usize = 4;
+            const ITERATIONS: usize = 15;
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let device = Arc::new(device);
+            let queue = Arc::new(queue);
+
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(THREADS);
+                for tid in 0..THREADS {
+                    let shared_d3d11 = Arc::clone(&shared_d3d11);
+                    let barrier = Arc::clone(&barrier);
+                    let device = Arc::clone(&device);
+                    let queue = Arc::clone(&queue);
+                    let pipeline = Arc::clone(&pipeline);
+                    handles.push(scope.spawn(move || {
+                        let d3d11_device = &shared_d3d11.0;
+                        let d3d11_context = &shared_d3d11.1;
+                        let width = 64u32;
+                        let height = 32u32;
+                        let desc = D3D11_TEXTURE2D_DESC {
+                            Width: width,
+                            Height: height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0
+                                | D3D11_BIND_RENDER_TARGET.0)
+                                as u32,
+                            CPUAccessFlags: 0,
+                            MiscFlags: 0,
+                        };
+                        let mut src_tex: Option<ID3D11Texture2D> = None;
+                        let mut dst_tex: Option<ID3D11Texture2D> = None;
+                        let mut staging_desc = desc;
+                        staging_desc.Usage = D3D11_USAGE_STAGING;
+                        staging_desc.BindFlags = 0;
+                        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                        let mut staging_tex: Option<ID3D11Texture2D> = None;
+                        unsafe {
+                            d3d11_device
+                                .CreateTexture2D(&desc, None, Some(&mut src_tex))
+                                .expect("CreateTexture2D src");
+                            d3d11_device
+                                .CreateTexture2D(&desc, None, Some(&mut dst_tex))
+                                .expect("CreateTexture2D dst");
+                            d3d11_device
+                                .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+                                .expect("CreateTexture2D staging");
+                        }
+                        let src_tex = src_tex.unwrap();
+                        let dst_tex = dst_tex.unwrap();
+                        let staging_tex = staging_tex.unwrap();
+
+                        let src_desc = crate::gpu::BufferDescription {
+                            size: (width as usize, height as usize, (width * 4) as usize),
+                            data: crate::gpu::BufferSource::DirectX11 {
+                                texture: src_tex.as_raw(),
+                                device: d3d11_device.as_raw(),
+                                device_context: d3d11_context.as_raw(),
+                            },
+                            ..Default::default()
+                        };
+                        let dst_desc = crate::gpu::BufferDescription {
+                            size: (width as usize, height as usize, (width * 4) as usize),
+                            data: crate::gpu::BufferSource::DirectX11 {
+                                texture: dst_tex.as_raw(),
+                                device: d3d11_device.as_raw(),
+                                device_context: d3d11_context.as_raw(),
+                            },
+                            ..Default::default()
+                        };
+
+                        let in_holder = crate::gpu::wgpu_interop::init_texture(
+                            &device,
+                            backend,
+                            &src_desc,
+                            wgpu::TextureFormat::Rgba8Unorm,
+                            true,
+                        )
+                        .expect("init_texture input should succeed");
+                        let out_holder = crate::gpu::wgpu_interop::init_texture(
+                            &device,
+                            backend,
+                            &dst_desc,
+                            wgpu::TextureFormat::Rgba8Unorm,
+                            false,
+                        )
+                        .expect("init_texture output should succeed");
+                        let in_view = in_holder
+                            .wgpu_texture
+                            .as_ref()
+                            .unwrap()
+                            .create_view(&wgpu::TextureViewDescriptor::default());
+                        let out_view = out_holder
+                            .wgpu_texture
+                            .as_ref()
+                            .unwrap()
+                            .create_view(&wgpu::TextureViewDescriptor::default());
+                        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: &pipeline.get_bind_group_layout(0),
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&in_view),
+                            }],
+                        });
+
+                        barrier.wait();
+
+                        for iter in 0..ITERATIONS {
+                            let mut expected = vec![0u8; (width * height * 4) as usize];
+                            for y in 0..height {
+                                for x in 0..width {
+                                    let off = ((y * width + x) * 4) as usize;
+                                    expected[off] = (x * 3 + tid as u32 * 19 + iter as u32) as u8;
+                                    expected[off + 1] = (y * 7 + iter as u32 * 11) as u8;
+                                    expected[off + 2] = ((x + y) * 5 + tid as u32 * 13) as u8;
+                                    expected[off + 3] = 255;
+                                }
+                            }
+                            {
+                                let _ctx_guard = D3D11ContextGuard::enter(d3d11_context);
+                                unsafe {
+                                    d3d11_context.UpdateSubresource(
+                                        &src_tex,
+                                        0,
+                                        None,
+                                        expected.as_ptr() as *const _,
+                                        width * 4,
+                                        0,
+                                    );
+                                    d3d11_context.Flush();
+                                }
+                            }
+
+                            let mut encoder = device.create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor::default(),
+                            );
+                            crate::gpu::wgpu_interop::handle_input_texture(
+                                &device,
+                                &src_desc,
+                                &queue,
+                                &mut encoder,
+                                &in_holder,
+                                wgpu::TextureFormat::Rgba8Unorm,
+                                width * 4,
+                            )
+                            .expect("handle_input_texture should succeed");
+
+                            {
+                                let mut rpass =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: None,
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: &out_view,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                                depth_slice: None,
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                        multiview_mask: None,
+                                    });
+                                rpass.set_pipeline(&pipeline);
+                                rpass.set_bind_group(0, &bind_group, &[]);
+                                rpass.draw(0..3, 0..1);
+                            }
+                            let sub = queue.submit(Some(encoder.finish()));
+                            crate::gpu::wgpu_interop::handle_output_texture_post(
+                                &device,
+                                &dst_desc,
+                                &out_holder,
+                                wgpu::TextureFormat::Rgba8Unorm,
+                                sub,
+                            )
+                            .expect("handle_output_texture_post should succeed");
+
+                            let mut actual = vec![0u8; expected.len()];
+                            {
+                                let _ctx_guard = D3D11ContextGuard::enter(d3d11_context);
+                                unsafe {
+                                    d3d11_context.CopyResource(&staging_tex, &dst_tex);
+                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                    d3d11_context
+                                        .Map(&staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                        .expect("Map staging");
+                                    for y in 0..height as usize {
+                                        let src_row = std::slice::from_raw_parts(
+                                            (mapped.pData as *const u8)
+                                                .add(y * mapped.RowPitch as usize),
+                                            (width * 4) as usize,
+                                        );
+                                        actual[y * (width * 4) as usize
+                                            ..(y + 1) * (width * 4) as usize]
+                                            .copy_from_slice(src_row);
+                                    }
+                                    d3d11_context.Unmap(&staging_tex, 0);
+                                }
+                            }
+                            assert_eq!(
+                                actual, expected,
+                                "parallel D3D11<->{backend:?} mismatch on thread {tid} iter {iter}"
+                            );
+                        }
+
+                        drop(in_holder);
+                        drop(out_holder);
+                    }));
+                }
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+            });
+
             let _ = device.poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: None,

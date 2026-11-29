@@ -816,7 +816,7 @@ pub fn handle_output_texture_post(
     buf: &BufferDescription,
     out_texture: &TextureHolder,
     format: wgpu::TextureFormat,
-    _sub_index: wgpu::SubmissionIndex,
+    sub_index: wgpu::SubmissionIndex,
 ) -> Result<(), String> {
     match &buf.data {
         #[cfg(target_os = "windows")]
@@ -827,7 +827,7 @@ pub fn handle_output_texture_post(
         } => {
             device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: None,
+                    submission_index: Some(sub_index),
                     timeout: None,
                 })
                 .map_err(|e| format!("WGPU wait before DirectX11 output copy failed: {e:?}"))?;
@@ -847,7 +847,7 @@ pub fn handle_output_texture_post(
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         BufferSource::CUDABuffer { buffer } => {
             let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: None,
+                submission_index: Some(sub_index),
                 timeout: None,
             });
             if let Some(NativeTexture::Cuda(cuda_mem)) = &out_texture.native_texture {
@@ -872,14 +872,14 @@ pub fn handle_output_texture_post(
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         BufferSource::Vulkan { .. } => {
             let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: None,
+                submission_index: Some(sub_index),
                 timeout: None,
             });
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         BufferSource::Metal { .. } | BufferSource::MetalBuffer { .. } => {
             let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: None,
+                submission_index: Some(sub_index),
                 timeout: None,
             });
         }

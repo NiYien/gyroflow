@@ -7,7 +7,7 @@ use crate::stabilization::{KernelParams, KernelParamsFlags};
 use crate::stabilization::distortion_models::DistortionModel;
 use parking_lot::{Mutex, RwLock};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use wgpu::Adapter;
 use wgpu::BufferUsages;
 use wgpu::util::DeviceExt;
@@ -37,6 +37,7 @@ enum PipelineType {
 // size-dependent bindings, so one compiled pipeline serves every buffer size.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PipelineKey {
+    device_instance_id: u64,
     device_key: (usize, u64),
     lens_id: String,
     digital_lens_id: String,
@@ -47,6 +48,18 @@ struct PipelineKey {
     pix_element_count: i32,
     bytes_per_pixel: i32,
     flags: i32,
+}
+
+fn staging_buffer_size(
+    metal_u16_buffer_compute: bool,
+    output_data: &BufferSource,
+    staging_size: i32,
+) -> u64 {
+    if !metal_u16_buffer_compute && matches!(output_data, BufferSource::Cpu { .. }) {
+        staging_size.max(16) as u64
+    } else {
+        16
+    }
 }
 
 // gpu-backend-reuse: NLE hosts interleave renders at several sizes (playback
@@ -69,6 +82,8 @@ pub struct WgpuWrapper {
     staging_buffer: Option<wgpu::Buffer>,
     timestamps: Option<PassTimestamps>,
     device_name: String,
+    #[allow(dead_code)]
+    device_instance_id: u64,
     buf_matrices: Option<wgpu::Buffer>,
     buf_coeffs: Option<wgpu::Buffer>,
     buf_params: Option<wgpu::Buffer>,
@@ -173,35 +188,43 @@ impl Drop for WgpuWrapper {
 lazy_static::lazy_static! {
     static ref INSTANCE: Mutex<wgpu::Instance> = Mutex::new(wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()));
     static ref ADAPTERS: RwLock<Vec<Adapter>> = RwLock::new(Vec::new());
+    static ref ADAPTER_INIT_LOCK: Mutex<()> = Mutex::new(());
     static ref ADAPTER: AtomicUsize = AtomicUsize::new(0);
     // Keyed by (adapter index, host command-queue ptr). wgpu handles are
     // internally ref-counted, so cloning shares the underlying device.
-    static ref SHARED_DEVICES: Mutex<std::collections::HashMap<(usize, u64), (wgpu::Device, wgpu::Queue)>> = Mutex::new(Default::default());
+    // Stores `(device_instance_id, device, queue)` so cached pipelines stay
+    // scoped to the exact device instance that compiled them.
+    static ref SHARED_DEVICES: Mutex<std::collections::HashMap<(usize, u64), (u64, wgpu::Device, wgpu::Queue)>> = Mutex::new(Default::default());
+    static ref SHARED_DEVICE_INIT_LOCK: Mutex<()> = Mutex::new(());
     static ref SHARED_PIPELINES: Mutex<std::collections::HashMap<PipelineKey, PipelineType>> = Mutex::new(Default::default());
 }
+static NEXT_DEVICE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const EXCLUSIONS: &[&'static str] = &["Microsoft Basic Render Driver"];
 
 impl WgpuWrapper {
     pub fn list_devices() -> Vec<ProcessingDeviceInfo> {
         if ADAPTERS.read().is_empty() {
-            let devices = std::panic::catch_unwind(|| -> Vec<Adapter> {
-                pollster::block_on(INSTANCE.lock().enumerate_adapters(wgpu::Backends::all()))
-                    .into_iter()
-                    .filter(|x| !EXCLUSIONS.iter().any(|e| x.get_info().name.contains(e)))
-                    .collect()
-            });
-            match devices {
-                Ok(devices) => {
-                    *ADAPTERS.write() = devices;
-                }
-                Err(e) => {
-                    if let Some(s) = e.downcast_ref::<&str>() {
-                        log::error!("Failed to initialize wgpu {}", s);
-                    } else if let Some(s) = e.downcast_ref::<String>() {
-                        log::error!("Failed to initialize wgpu {}", s);
-                    } else {
-                        log::error!("Failed to initialize wgpu {:?}", e);
+            let _init_guard = ADAPTER_INIT_LOCK.lock();
+            if ADAPTERS.read().is_empty() {
+                let devices = std::panic::catch_unwind(|| -> Vec<Adapter> {
+                    pollster::block_on(INSTANCE.lock().enumerate_adapters(wgpu::Backends::all()))
+                        .into_iter()
+                        .filter(|x| !EXCLUSIONS.iter().any(|e| x.get_info().name.contains(e)))
+                        .collect()
+                });
+                match devices {
+                    Ok(devices) => {
+                        *ADAPTERS.write() = devices;
+                    }
+                    Err(e) => {
+                        if let Some(s) = e.downcast_ref::<&str>() {
+                            log::error!("Failed to initialize wgpu {}", s);
+                        } else if let Some(s) = e.downcast_ref::<String>() {
+                            log::error!("Failed to initialize wgpu {}", s);
+                        } else {
+                            log::error!("Failed to initialize wgpu {:?}", e);
+                        }
                     }
                 }
             }
@@ -247,6 +270,9 @@ impl WgpuWrapper {
             i += 1;
         }
         None
+    }
+    pub fn current_device_index() -> usize {
+        ADAPTER.load(SeqCst)
     }
     pub fn get_info() -> Option<String> {
         let lock = ADAPTERS.read();
@@ -298,8 +324,9 @@ impl WgpuWrapper {
         let name = info.name.clone();
         let list_name = format!("[wgpu] {} ({:?})", info.name, info.backend);
 
-        ADAPTERS.write().push(adapter);
-        ADAPTER.store(ADAPTERS.read().len() - 1, SeqCst);
+        let mut adapters = ADAPTERS.write();
+        adapters.push(adapter);
+        ADAPTER.store(adapters.len() - 1, SeqCst);
 
         Some((name, list_name))
     }
@@ -345,9 +372,12 @@ impl WgpuWrapper {
         let drawing_enabled = (params.flags & 8) == 8;
 
         let mut adapter_id = ADAPTER.load(SeqCst);
-        let adapter_initialized = ADAPTERS.read().get(adapter_id).is_some();
-        if !adapter_initialized {
-            Self::initialize_context();
+        if ADAPTERS.read().get(adapter_id).is_none() {
+            let _init_guard = ADAPTER_INIT_LOCK.lock();
+            adapter_id = ADAPTER.load(SeqCst);
+            if ADAPTERS.read().get(adapter_id).is_none() {
+                Self::initialize_context();
+            }
         }
         let lock = ADAPTERS.read();
         adapter_id = ADAPTER.load(SeqCst);
@@ -374,10 +404,8 @@ impl WgpuWrapper {
             let host_queue_key: u64 = 0;
             let device_key = (adapter_id, host_queue_key);
             let init_t_device = std::time::Instant::now();
-            let cached_device = if shared_init_enabled() { SHARED_DEVICES.lock().get(&device_key).cloned() } else { None };
-            let device_shared = cached_device.is_some();
-            let (device, queue) = if let Some(dq) = cached_device { dq } else {
-                let dq = match &buffers.input.data {
+            let create_device = || -> Result<(wgpu::Device, wgpu::Queue), WgpuError> {
+                match &buffers.input.data {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 BufferSource::Metal { command_queue, .. }
                 | BufferSource::MetalBuffer { command_queue, .. }
@@ -440,7 +468,7 @@ impl WgpuWrapper {
                                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                             },
                         )
-                        .map_err(|e| WgpuError::RequestDevice(e))?
+                        .map_err(|e| WgpuError::RequestDevice(e))
                 },
                 _ => {
                     let max_buffer_bits = if cfg!(any(target_os = "android", target_os = "ios")) {
@@ -513,19 +541,38 @@ impl WgpuWrapper {
                         result = device.map_err(|e| WgpuError::RequestDevice(e));
                         break;
                     }
-                    result?
+                    result
                 }
-                };
-                if shared_init_enabled() {
-                    SHARED_DEVICES.lock().insert(device_key, (dq.0.clone(), dq.1.clone()));
                 }
-                dq
+            };
+            let (device_shared, (device_instance_id, device, queue)) = if shared_init_enabled() {
+                if let Some(dq) = SHARED_DEVICES.lock().get(&device_key).cloned() {
+                    (true, dq)
+                } else {
+                    // Serialize cold device creation so concurrent threads share one Device/Queue.
+                    let _device_init_guard = SHARED_DEVICE_INIT_LOCK.lock();
+                    if let Some(dq) = SHARED_DEVICES.lock().get(&device_key).cloned() {
+                        (true, dq)
+                    } else {
+                        let (device, queue) = create_device()?;
+                        device.on_uncaptured_error(std::sync::Arc::new(|e| {
+                            log::error!("Uncaptured device error: {e:?}");
+                        }));
+                        let device_instance_id = NEXT_DEVICE_INSTANCE_ID.fetch_add(1, SeqCst);
+                        let entry = (device_instance_id, device.clone(), queue.clone());
+                        SHARED_DEVICES.lock().insert(device_key, entry);
+                        (false, (device_instance_id, device, queue))
+                    }
+                }
+            } else {
+                let (device, queue) = create_device()?;
+                device.on_uncaptured_error(std::sync::Arc::new(|e| {
+                    log::error!("Uncaptured device error: {e:?}");
+                }));
+                let device_instance_id = NEXT_DEVICE_INSTANCE_ID.fetch_add(1, SeqCst);
+                (false, (device_instance_id, device, queue))
             };
             let device_ms = init_t_device.elapsed().as_millis() as u64;
-
-            device.on_uncaptured_error(std::sync::Arc::new(|e| {
-                log::error!("Uncaptured device error: {e:?}");
-            }));
 
             if !drawing_enabled {
                 drawing_len = 16;
@@ -609,7 +656,11 @@ impl WgpuWrapper {
             let staging_size = padded_out_stride * output_height;
 
             let staging_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                size: if metal_u16_buffer_compute { 16 } else { staging_size as u64 },
+                size: staging_buffer_size(
+                    metal_u16_buffer_compute,
+                    &buffers.output.data,
+                    staging_size,
+                ),
                 usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 label: None,
                 mapped_at_creation: false,
@@ -649,6 +700,7 @@ impl WgpuWrapper {
             // size-independent (sizes flow in via uniforms and runtime-validated
             // bindings) — look up by variant key before compiling.
             let pipeline_key = PipelineKey {
+                device_instance_id,
                 device_key,
                 lens_id: distortion_model.id().to_string(),
                 digital_lens_id: digital_lens.as_ref().map(|x| x.id().to_string()).unwrap_or_default(),
@@ -1014,6 +1066,7 @@ impl WgpuWrapper {
                 staging_buffer: Some(staging_buffer),
                 timestamps,
                 device_name: format!("{} ({:?})", adapter.get_info().name, adapter.get_info().backend),
+                device_instance_id,
                 out_texture,
                 in_texture,
                 buf_matrices: Some(buf_matrices),
@@ -1275,11 +1328,36 @@ impl WgpuWrapper {
                 }
                 if let Some(Ok(())) = result {
                     let _readback_timer = super::timing::StageTimer::new(super::timing::Stage::Readback);
+                    let row_bytes = buffers.output.size.2;
+                    let expected_out_bytes = buffers.output.size.1.saturating_mul(row_bytes);
+                    let expected_staged_bytes = buffers
+                        .output
+                        .size
+                        .1
+                        .saturating_mul(self.padded_out_stride as usize);
                     let data = buffer_slice.get_mapped_range();
-                    if self.padded_out_stride == buffers.output.size.2 as u32 {
+                    let staged = data.as_ref();
+                    if (self.padded_out_stride as usize) < row_bytes
+                        || buffer.len() < expected_out_bytes
+                        || staged.len() < expected_staged_bytes
+                    {
+                        let staged_len = staged.len();
+                        drop(data);
+                        log::error!(
+                            target: "gpu",
+                            "wgpu readback buffer size mismatch: dst={} (expected >= {}), staged={} (expected >= {}), row_bytes={}, padded_stride={}",
+                            buffer.len(),
+                            expected_out_bytes,
+                            staged_len,
+                            expected_staged_bytes,
+                            row_bytes,
+                            self.padded_out_stride
+                        );
+                        return false;
+                    }
+                    if self.padded_out_stride == row_bytes as u32 {
                         // Fast path
-                        (&mut buffer[..buffers.output.size.1 * buffers.output.size.2])
-                            .copy_from_slice(data.as_ref());
+                        buffer[..expected_out_bytes].copy_from_slice(&staged[..expected_out_bytes]);
                     } else {
                         // data.as_ref()
                         //     .chunks(self.padded_out_stride as usize)
@@ -1289,11 +1367,11 @@ impl WgpuWrapper {
                         //     });
                         use rayon::iter::{IndexedParallelIterator, ParallelIterator};
                         use rayon::prelude::{ParallelSlice, ParallelSliceMut};
-                        data.as_ref()
+                        staged[..expected_staged_bytes]
                             .par_chunks(self.padded_out_stride as usize)
-                            .zip(buffer.par_chunks_mut(buffers.output.size.2))
+                            .zip(buffer[..expected_out_bytes].par_chunks_mut(row_bytes))
                             .for_each(|(src, dest)| {
-                                dest.copy_from_slice(&src[0..buffers.output.size.2]);
+                                dest.copy_from_slice(&src[0..row_bytes]);
                             });
                     }
 
@@ -1373,6 +1451,96 @@ mod tests {
         buffers.input = descriptor(0, 3, 128, true); assert!(!valid(&buffers, &params));
         buffers.input = descriptor(1, 0, 128, true); buffers.output = descriptor(2, 0, 128, true);
         assert!(!valid(&buffers, &params));
+    }
+
+    #[test]
+    fn staging_buffer_is_minimal_for_non_cpu_outputs() {
+        let mut cpu_bytes = vec![0u8; 64];
+        let cpu_source = BufferSource::Cpu {
+            buffer: &mut cpu_bytes,
+        };
+        assert_eq!(staging_buffer_size(false, &cpu_source, 4096), 4096);
+        assert_eq!(staging_buffer_size(true, &cpu_source, 4096), 16);
+        assert_eq!(staging_buffer_size(false, &BufferSource::None, 33_177_600), 16);
+        #[cfg(target_os = "windows")]
+        {
+            let dx_source = BufferSource::DirectX11 {
+                texture: std::ptr::null_mut(),
+                device: std::ptr::null_mut(),
+                device_context: std::ptr::null_mut(),
+            };
+            assert_eq!(staging_buffer_size(false, &dx_source, 33_177_600), 16);
+        }
+    }
+
+    #[test]
+    fn shared_device_init_is_thread_safe() {
+        use crate::gpu::BufferDescription;
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 4;
+        let devices = WgpuWrapper::list_devices();
+        if devices.is_empty() {
+            return;
+        }
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let instance_ids: Vec<u64> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let barrier = Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    let _ = WgpuWrapper::list_devices();
+                    let mut in_buf = vec![0u8; 32 * 32 * 4];
+                    let mut out_buf = vec![0u8; 32 * 32 * 4];
+                    let buffers = Buffers {
+                        input: BufferDescription {
+                            size: (32, 32, 128),
+                            data: BufferSource::Cpu {
+                                buffer: &mut in_buf,
+                            },
+                            ..Default::default()
+                        },
+                        output: BufferDescription {
+                            size: (32, 32, 128),
+                            data: BufferSource::Cpu {
+                                buffer: &mut out_buf,
+                            },
+                            ..Default::default()
+                        },
+                    };
+                    let params = KernelParams {
+                        width: 32,
+                        height: 32,
+                        stride: 128,
+                        output_width: 32,
+                        output_height: 32,
+                        output_stride: 128,
+                        bytes_per_pixel: 4,
+                        pix_element_count: 4,
+                        interpolation: 2,
+                        matrix_count: 1,
+                        ..Default::default()
+                    };
+                    WgpuWrapper::new(
+                        &params,
+                        (wgpu::TextureFormat::Rgba8Unorm, "f32", true),
+                        DistortionModel::default(),
+                        None,
+                        &buffers,
+                        16,
+                    )
+                    .expect("concurrent WgpuWrapper::new should succeed")
+                    .device_instance_id
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert!(
+            instance_ids.windows(2).all(|w| w[0] == w[1]),
+            "all threads should share one device instance id: {instance_ids:?}"
+        );
     }
 
     #[test]

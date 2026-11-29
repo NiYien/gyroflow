@@ -2726,16 +2726,17 @@ impl StabilizationManager {
             })?;
         }
 
-        let (use_cache, hash, current_hash) = {
+        let (use_cache, hash, current_hash, has_pending_device) = {
             let stab = self.stabilization.read();
             (
                 stab.cache_frame_transform,
                 stab.get_current_checksum(buffers),
                 stab.initialized_backend.get_hash(),
+                stab.pending_device_change.is_some(),
             )
         };
 
-        if use_cache || hash != current_hash {
+        if use_cache || hash != current_hash || has_pending_device {
             if let Some(mut undist) = self
                 .stabilization
                 .try_write_for(std::time::Duration::from_millis(30000))
