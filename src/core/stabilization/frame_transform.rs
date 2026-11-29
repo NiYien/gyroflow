@@ -46,6 +46,66 @@ pub struct FrameTransform {
 }
 
 impl FrameTransform {
+    /// Output-plane rigid translation and optional isotropic axial scaling around `(cx, cy)`.
+    /// Keeping this in the output plane prevents lateral shift from coupling into zoom or per-row shear.
+    fn translation_matrix(
+        new_k: &Matrix3<f64>,
+        r: &Matrix3<f64>,
+        t: Vector3<f64>,
+        along_axis: bool,
+        inverse: bool,
+    ) -> Option<Matrix3<f64>> {
+        let scale = if along_axis { 1.0 + t.z } else { 1.0 };
+        if !(scale.is_finite() && scale > 0.5) {
+            return None;
+        }
+        let v = r * Vector3::new(t.x, t.y, 0.0);
+        let (fx, fy) = (new_k[(0, 0)], new_k[(1, 1)]);
+        let (cx, cy) = (new_k[(0, 2)], new_k[(1, 2)]);
+        let (dx, dy) = (fx * v.x, fy * v.y);
+        if !(dx.is_finite() && dy.is_finite()) {
+            return None;
+        }
+        if inverse {
+            let inv_s = 1.0 / scale;
+            Some(Matrix3::new(
+                inv_s, 0.0, cx * (1.0 - inv_s) + dx * inv_s,
+                0.0, inv_s, cy * (1.0 - inv_s) + dy * inv_s,
+                0.0, 0.0, 1.0,
+            ))
+        } else {
+            Some(Matrix3::new(
+                scale, 0.0, cx * (1.0 - scale) - dx,
+                0.0, scale, cy * (1.0 - scale) - dy,
+                0.0, 0.0, 1.0,
+            ))
+        }
+    }
+
+    /// Evaluates the whole-frame translation matrix once at `timestamp_ms` when `per_row` is off.
+    fn frame_translation_matrix(
+        gyro: &GyroSource,
+        params: &ComputeParams,
+        new_k: &Matrix3<f64>,
+        smoothed_quat1: &Quat64,
+        image_rotation: &Matrix3<f64>,
+        timestamp_ms: f64,
+        focal_px: f64,
+        inverted: bool,
+        config: &TranslationConfig,
+        along_axis: bool,
+        inverse: bool,
+    ) -> Option<Matrix3<f64>> {
+        if config.per_row {
+            return None;
+        }
+        let r_frame = Self::image_rotation_matrix(smoothed_quat1, image_rotation, inverted);
+        optical_translation_for(
+            gyro, params, &Quat64::identity(), timestamp_ms, timestamp_ms, focal_px, inverted, config,
+        )
+        .and_then(|t| Self::translation_matrix(new_k, &r_frame, t, along_axis, inverse))
+    }
+
     /// `detected_source` is the camera type optionally followed by ` <model>`, so a
     /// Sony clip reads either "Sony" or "Sony <model>". Both forms are matched
     /// explicitly so an unrelated brand whose name merely starts with the same
@@ -603,6 +663,12 @@ impl FrameTransform {
         };
 
         let translation_config = TranslationConfig::resolved();
+        let along_axis = gyro.optical_translation.as_ref().is_some_and(|t| t.settings.along_axis);
+        let frame_translation = Self::frame_translation_matrix(
+            &gyro, params, &new_k, &smoothed_quat1, &image_rotation,
+            timestamp_ms, scaled_k[(0, 0)], params.framebuffer_inverted,
+            &translation_config, along_axis, true,
+        );
 
         let matrices = (0..rows)
             .into_par_iter()
@@ -680,6 +746,18 @@ impl FrameTransform {
                     );
                 }
                 let mut i_r = i_r.unwrap_or_default();
+                let translation = if translation_config.per_row {
+                    optical_translation_for(
+                        &gyro, params, &source, quat_time, timestamp_ms, scaled_k[(0, 0)],
+                        params.framebuffer_inverted, &translation_config,
+                    )
+                    .and_then(|t| Self::translation_matrix(&new_k, &r, t, along_axis, true))
+                } else {
+                    frame_translation
+                };
+                if let Some(m) = translation {
+                    i_r *= m;
+                }
                 if let Some(b) = breathing {
                     // Lens breathing: a zoom of the output around its centre, by the row's magnification
                     if let Some(m) = Self::breathing_matrix(
@@ -689,21 +767,6 @@ impl FrameTransform {
                     ) {
                         i_r *= m;
                     }
-                }
-                if let Some(mut t) = optical_translation_for(
-                    &gyro, params, &source, quat_time, timestamp_ms, scaled_k[(0, 0)],
-                    params.framebuffer_inverted, &translation_config,
-                ) {
-                    if !gyro.optical_translation.as_ref().unwrap().settings.along_axis {
-                        // With B=P^-1 and s=P*t, adding t to B's last column gives u'=(1+s.z)*u-s.xy.
-                        // Remove only its output scale around C: s'=s-C*s.z, t'=B*s'=t-B*C*s.z.
-                        // Breathing fixes C and leaves P's last row unchanged, so the pre-breathing P gives s.z.
-                        let centre = Vector3::new(new_k[(0, 2)], new_k[(1, 2)], 1.0);
-                        t -= i_r * centre * (new_k * r * t).z;
-                    }
-                    i_r[(0, 2)] += t.x;
-                    i_r[(1, 2)] += t.y;
-                    i_r[(2, 2)] += t.z;
                 }
                 let i_r: Matrix3<f32> = nalgebra::convert(i_r);
                 [
@@ -865,6 +928,12 @@ impl FrameTransform {
         };
 
         let translation_config = TranslationConfig::resolved();
+        let along_axis = gyro.optical_translation.as_ref().is_some_and(|t| t.settings.along_axis);
+        let frame_translation = Self::frame_translation_matrix(
+            &gyro, params, &new_k, &smoothed_quat1, &image_rotation,
+            timestamp_ms, scaled_k[(0, 0)], false,
+            &translation_config, along_axis, false,
+        );
 
         let rotations: Vec<Matrix3<f64>> = points_iter
             .iter()
@@ -883,17 +952,25 @@ impl FrameTransform {
                 let source = gyro.org_quat_at_timestamp(quat_time);
                 let quat = smoothed_quat1 * quat1 * source;
 
-                let mut r = image_rotation * *quat.to_rotation_matrix().matrix();
-                r[(0, 1)] *= -1.0;
-                r[(0, 2)] *= -1.0;
-                r[(1, 0)] *= -1.0;
-                r[(2, 0)] *= -1.0;
+                let mut r = Self::image_rotation_matrix(&quat, &image_rotation, false);
 
                 if params.suppress_rotation {
                     r = Matrix3::identity();
                 }
 
                 let mut p = new_k * r;
+                let translation = if translation_config.per_row {
+                    optical_translation_for(
+                        &gyro, params, &source, quat_time, timestamp_ms, scaled_k[(0, 0)],
+                        false, &translation_config,
+                    )
+                    .and_then(|t| Self::translation_matrix(&new_k, &r, t, along_axis, false))
+                } else {
+                    frame_translation
+                };
+                if let Some(m) = translation {
+                    p = m * p;
+                }
                 if let Some(b) = breathing {
                     // Looked up by the same index `at_timestamp` looks its matrices up by: the point's readout position
                     let readout_pos = if frame_readout_time.abs() > 0.0 {
@@ -916,21 +993,6 @@ impl FrameTransform {
                         true,
                     ) {
                         p = m * p;
-                    }
-                }
-                if let Some(t) = optical_translation_for(
-                    &gyro, params, &source, quat_time, timestamp_ms, scaled_k[(0, 0)],
-                    false, &translation_config,
-                ) {
-                    let mut s = p * t;
-                    if !gyro.optical_translation.as_ref().unwrap().settings.along_axis {
-                        // The same output-plane transform as the inverse path: preserve the displacement at C,
-                        // with unit scale everywhere. Dropping s.z alone would also move C by the principal point.
-                        s -= Vector3::new(new_k[(0, 2)], new_k[(1, 2)], 1.0) * s.z;
-                    }
-                    let d = 1.0 + s.z;
-                    if d > 0.5 {
-                        p -= s * p.row(2) / d;
                     }
                 }
                 p
@@ -1573,11 +1635,114 @@ mod tests {
         let mut gyro = q.gyro.read().clone();
         gyro.optical_translation = Some(OpticalTranslation::with_curve(vec![(0, [0.0, 0.0, 0.0]), (1_000_000, [0.03, 0.0, 0.0])]));
         let source = Quat64::identity();
-        let per_row = TranslationConfig::DEFAULT;
-        let per_frame = TranslationConfig { per_row: false, ..TranslationConfig::DEFAULT };
+        let per_frame = TranslationConfig::DEFAULT;
+        assert!(!per_frame.per_row);
+        let per_row = TranslationConfig { per_row: true, ..TranslationConfig::DEFAULT };
         let at = |time: f64, config: &TranslationConfig| optical_translation_for(&gyro, &q, &source, time, 500.0, 1400.0, false, config).unwrap().x;
         assert!((at(494.0, &per_row) - at(506.0, &per_row)).abs() > 1e-4);
         assert_eq!(at(494.0, &per_frame), at(506.0, &per_frame));
+    }
+
+    #[test]
+    fn default_translation_is_pure_whole_frame_rigid_under_rolling_shutter() {
+        for along_axis in [false, true] {
+            let mut p = stabilized_params(12.0);
+            p.apply_optical_translation = true;
+            {
+                let mut gyro = p.gyro.write();
+                let mut t = OpticalTranslation::with_curve(vec![(0, [0.0, 0.0, 0.0]), (1_000_000, [0.03, -0.02, 0.015])]);
+                t.settings.along_axis = along_axis;
+                gyro.optical_translation = Some(t);
+            }
+            let base = untranslated(&p);
+            let (_, _, new_k, _, _, _, _, _) = FrameTransform::at_timestamp_for_points(&p, &POINTS, 500.0, Some(0), true);
+            let (cx, cy) = (new_k[(0, 2)], new_k[(1, 2)]);
+            let expected_scale = if along_axis {
+                1.0 + optical_translation_for(&p.gyro.read(), &p, &Quat64::identity(), 500.0, 500.0, 1400.0, false, &TranslationConfig::resolved()).unwrap().z
+            } else {
+                1.0
+            };
+            let to_out = |q: &ComputeParams| -> Vec<(f32, f32)> {
+                let (k, coeffs, _, rotations, is, mesh, fov, r_limit) = FrameTransform::at_timestamp_for_points(q, &POINTS, 500.0, Some(0), true);
+                undistort_points(&POINTS, k, &coeffs, rotations[0], None, Some(rotations), q, 1.0, fov, 500.0, is, mesh, r_limit)
+            };
+            let a = to_out(&base);
+            let b = to_out(&p);
+            let shift_0 = (b[0].0 as f64 - cx - expected_scale * (a[0].0 as f64 - cx), b[0].1 as f64 - cy - expected_scale * (a[0].1 as f64 - cy));
+            assert!(shift_0.0.hypot(shift_0.1) > 1.0);
+            for i in 0..POINTS.len() {
+                let shift_i = (b[i].0 as f64 - cx - expected_scale * (a[i].0 as f64 - cx), b[i].1 as f64 - cy - expected_scale * (a[i].1 as f64 - cy));
+                assert!((shift_i.0 - shift_0.0).abs() < 0.02 && (shift_i.1 - shift_0.1).abs() < 0.02,
+                    "along_axis={along_axis} point {i}: {shift_i:?} vs {shift_0:?}");
+            }
+            let t = FrameTransform::at_timestamp(&p, 500.0, 0);
+            let mut kp = t.kernel_params;
+            (kp.width, kp.height, kp.output_width, kp.output_height) = (W as i32, H as i32, W as i32, H as i32);
+            for (pt, out) in POINTS.iter().zip(&b) {
+                let back = Stabilization::rotate_and_distort(*out, (pt.1 as usize).min(t.matrices.len() - 1), &kp, &t.matrices, &p.distortion_model, None, kp.r_limit * kp.r_limit, &[]).unwrap();
+                assert!((back.0 - pt.0).abs() < 0.05 && (back.1 - pt.1).abs() < 0.05, "{pt:?} -> {out:?} -> {back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn translation_with_axial_compensation_stays_isotropic_and_unskewed_when_tilted() {
+        let make = |inverted: bool| {
+            let mut p = translated(0.0, Quat64::identity(), [0.0; 3], true);
+            p.video_rotation = 90.0;
+            p.framebuffer_inverted = inverted;
+            {
+                let mut gyro = p.gyro.write();
+                let correction = Quat64::from_euler_angles(0.15, -0.2, 0.0);
+                gyro.smoothed_quaternions.insert(0, correction);
+                gyro.smoothed_quaternions.insert(1_000_000, correction);
+                gyro.file_metadata.write().lens_breathing[0].scale = vec![0.82];
+                let mut t = OpticalTranslation::with_curve(vec![(0, [0.01, -0.006, 0.01]), (1_000_000, [0.01, -0.006, 0.01])]);
+                t.settings.along_axis = true;
+                gyro.optical_translation = Some(t);
+            }
+            p
+        };
+        let p = make(false);
+        let base = untranslated(&p);
+        let (fx, cx, cy) = output_focal(&p);
+        let a: Vec<_> = POINTS.iter().map(|&pt| to_output(&base, pt)).collect();
+        let b: Vec<_> = POINTS.iter().map(|&pt| to_output(&p, pt)).collect();
+        // Output-plane matrix precedes breathing: breathing scales the displacement by 1/0.82.
+        let r_frame = FrameTransform::image_rotation_matrix(
+            &Quat64::from_euler_angles(0.15, -0.2, 0.0),
+            &Matrix3::new_rotation(90.0_f64.to_radians()),
+            false,
+        );
+        let v = r_frame * Vector3::new(0.01, -0.006, 0.0);
+        let expected_dx = -(fx / 0.82) * v.x;
+        let expected_dy = -(fx / 0.82) * v.y;
+        let expected_scale = 0.99;
+        for i in 0..POINTS.len() {
+            let got_x = b[i].0 as f64 - cx - expected_scale * (a[i].0 as f64 - cx);
+            let got_y = b[i].1 as f64 - cy - expected_scale * (a[i].1 as f64 - cy);
+            assert!((got_x - expected_dx).abs() < 0.02 && (got_y - expected_dy).abs() < 0.02,
+                "point {i}: got=({got_x}, {got_y}) expected=({expected_dx}, {expected_dy})");
+        }
+        assert_round_trip(&p);
+        for &out in &POINTS {
+            let source = to_source(&p, out, 0).unwrap();
+            let back = to_output(&p, source);
+            assert!((back.0 - out.0).abs() < 0.05 && (back.1 - out.1).abs() < 0.05);
+        }
+        // Without video_rotation, framebuffer_inverted flips only the vertical source shift.
+        let mut up = make(false);
+        let mut inv = make(true);
+        up.video_rotation = 0.0;
+        inv.video_rotation = 0.0;
+        let centre = (W as f32 / 2.0, H as f32 / 2.0);
+        let moved = |q: &ComputeParams| {
+            let (s0, s1) = (to_source(&untranslated(q), centre, 0).unwrap(), to_source(q, centre, 0).unwrap());
+            (s1.0 - s0.0, s1.1 - s0.1)
+        };
+        let (mu, mi) = (moved(&up), moved(&inv));
+        assert!(mu.0.abs() > 1.0 && mu.1.abs() > 1.0);
+        assert!((mi.0 - mu.0).abs() < 0.05 && (mi.1 + mu.1).abs() < 0.05, "{mu:?} vs {mi:?}");
     }
 
     #[test]

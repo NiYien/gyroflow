@@ -80,7 +80,7 @@ pub struct TranslationConfig {
 }
 
 impl TranslationConfig {
-    pub const DEFAULT: Self = Self { track_age_k: 2.0, max_shift: 0.08, per_row: true };
+    pub const DEFAULT: Self = Self { track_age_k: 2.0, max_shift: 0.08, per_row: false };
 
     // More room for lateral motion must not increase forward/backward zoom compensation.
     pub(crate) fn max_axial_shift(self) -> f64 { self.max_shift.min(0.04) }
@@ -697,6 +697,10 @@ impl OpticalTranslation {
     }
 
     pub fn hash_into(&self, hasher: &mut impl Hasher) {
+        self.hash_into_with_config(&TranslationConfig::resolved(), hasher);
+    }
+
+    pub(crate) fn hash_into_with_config(&self, config: &TranslationConfig, hasher: &mut impl Hasher) {
         self.enabled.hash(hasher);
         self.settings.reference.to_bits().hash(hasher);
         self.settings.smoothness_s.to_bits().hash(hasher);
@@ -708,9 +712,9 @@ impl OpticalTranslation {
         if self.reconstruction_checksum != 0 { self.reconstruction_checksum.hash(hasher); }
         self.geometry_version.hash(hasher);
         self.output_path_checksum.hash(hasher);
-        let config = TranslationConfig::resolved();
         config.max_shift.to_bits().hash(hasher);
         config.max_axial_shift().to_bits().hash(hasher);
+        config.per_row.hash(hasher);
         self.samples.len().hash(hasher);
         for sample in &self.samples {
             sample.timestamp_us.hash(hasher);
@@ -857,7 +861,18 @@ mod tests {
     #[test]
     fn settings_default_to_the_spec_values() {
         assert_eq!(OpticalTranslationSettings::default(), OpticalTranslationSettings { reference: 1.0, smoothness_s: 1.0, along_axis: true, auto: false });
-        assert_eq!(TranslationConfig::DEFAULT, TranslationConfig { track_age_k: 2.0, max_shift: 0.08, per_row: true });
+        assert_eq!(TranslationConfig::DEFAULT, TranslationConfig { track_age_k: 2.0, max_shift: 0.08, per_row: false });
+    }
+
+    #[test]
+    fn checksum_follows_per_row_config() {
+        let t = OpticalTranslation::new((0..90).map(sample).collect(), Default::default());
+        let hash_for = |per_row: bool| {
+            let mut h = DefaultHasher::new();
+            t.hash_into_with_config(&TranslationConfig { per_row, ..TranslationConfig::DEFAULT }, &mut h);
+            h.finish()
+        };
+        assert_ne!(hash_for(false), hash_for(true));
     }
 
     #[test]
