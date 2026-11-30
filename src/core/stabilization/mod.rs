@@ -110,14 +110,32 @@ thread_local! {
 // call this function (from within the render thread) when it observes a
 // gpu_epoch change.
 pub fn clear_caller_thread_gpu_caches() {
+    let _ = clear_caller_thread_gpu_caches_counted();
+}
+
+pub fn clear_caller_thread_gpu_caches_counted() -> (usize, usize) {
     #[cfg(feature = "use-opencl")]
-    CACHED_OPENCL.with(|x| x.borrow_mut().clear());
-    CACHED_WGPU.with(|x| {
-        let inner = x
-            .0
-            .replace(WgpuCache::new(std::num::NonZeroUsize::new(15).unwrap()));
-        queue_wgpu_drop(inner);
+    let opencl_cleared = CACHED_OPENCL.with(|x| {
+        let mut cache = x.borrow_mut();
+        let count = cache.len();
+        cache.clear();
+        count
     });
+    #[cfg(not(feature = "use-opencl"))]
+    let opencl_cleared = 0;
+
+    let wgpu_cleared = CACHED_WGPU.with(|x| {
+        let count = x.0.borrow().len();
+        if count > 0 {
+            let inner = x
+                .0
+                .replace(WgpuCache::new(std::num::NonZeroUsize::new(15).unwrap()));
+            queue_wgpu_drop(inner);
+        }
+        count
+    });
+
+    (opencl_cleared, wgpu_cleared)
 }
 
 bitflags::bitflags! {
@@ -931,6 +949,30 @@ impl Stabilization {
         prepare_processing_device_infos(ret)
     }
 
+    #[cfg(feature = "use-opencl")]
+    fn can_reuse_opencl_device(
+        gpu_list: &[String],
+        device_index: isize,
+        initialized_opencl: bool,
+        has_active_context: impl FnOnce(usize) -> bool,
+    ) -> bool {
+        if device_index < 0 || !initialized_opencl {
+            return false;
+        }
+        let Some(name) = gpu_list.get(device_index as usize) else {
+            return false;
+        };
+        if !name.starts_with("[OpenCL]") {
+            return false;
+        }
+        let first_ind = gpu_list
+            .iter()
+            .position(|m| m.starts_with("[OpenCL]"))
+            .unwrap_or(0);
+        let ocl_ind = device_index - first_ind as isize;
+        ocl_ind >= 0 && has_active_context(ocl_ind as usize)
+    }
+
     pub fn set_device(&mut self, i: isize) {
         self.pending_device_change = Some(i);
     }
@@ -940,7 +982,6 @@ impl Stabilization {
             && self.share_wgpu_instances
             && self.pending_gpu_drop.is_empty()
             && self.wgpu.is_none()
-            && matches!(self.initialized_backend, BackendType::Wgpu(_))
         {
             #[cfg(feature = "use-opencl")]
             let no_cl = self.cl.is_none();
@@ -948,20 +989,34 @@ impl Stabilization {
             let no_cl = true;
             if no_cl {
                 let gpu_list = GPU_LIST.read();
-                if let Some(name) = gpu_list.get(i as usize) {
-                    if name.starts_with("[wgpu]") {
-                        let first_ind = gpu_list
-                            .iter()
-                            .position(|m| m.starts_with("[wgpu]"))
-                            .unwrap_or(0);
-                        let wgpu_ind = i - first_ind as isize;
-                        if wgpu_ind >= 0
-                            && wgpu::WgpuWrapper::current_device_index() == wgpu_ind as usize
-                        {
-                            // Keep `stab_data` and thread-local WGPU caches intact when
-                            // multiple render threads keep selecting the same WGPU adapter.
-                            self.next_backend = Some("wgpu");
-                            return true;
+                #[cfg(feature = "use-opencl")]
+                if Self::can_reuse_opencl_device(
+                    &gpu_list,
+                    i,
+                    matches!(self.initialized_backend, BackendType::OpenCL(_)),
+                    |idx| opencl::OclWrapper::has_active_context(idx, buffers),
+                ) {
+                    // Keep `stab_data` and thread-local OpenCL caches intact when
+                    // the active OpenCL context already matches this device and surface.
+                    self.next_backend = Some("opencl");
+                    return true;
+                }
+                if matches!(self.initialized_backend, BackendType::Wgpu(_)) {
+                    if let Some(name) = gpu_list.get(i as usize) {
+                        if name.starts_with("[wgpu]") {
+                            let first_ind = gpu_list
+                                .iter()
+                                .position(|m| m.starts_with("[wgpu]"))
+                                .unwrap_or(0);
+                            let wgpu_ind = i - first_ind as isize;
+                            if wgpu_ind >= 0
+                                && wgpu::WgpuWrapper::current_device_index() == wgpu_ind as usize
+                            {
+                                // Keep `stab_data` and thread-local WGPU caches intact when
+                                // multiple render threads keep selecting the same WGPU adapter.
+                                self.next_backend = Some("wgpu");
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1010,13 +1065,27 @@ impl Stabilization {
             if name.starts_with("[OpenCL]") {
                 self.initialized_backend = BackendType::None;
                 #[cfg(feature = "use-opencl")]
-                match opencl::OclWrapper::set_device(i as usize, buffers) {
-                    Ok(_) => {
-                        self.next_backend = Some("opencl");
-                        return true;
-                    }
-                    Err(e) => {
-                        log::error!("Failed to set OpenCL device {}: {:?}", name, e);
+                {
+                    let first_ind = gpu_list
+                        .iter()
+                        .position(|m| m.starts_with("[OpenCL]"))
+                        .unwrap_or(0);
+                    let ocl_ind = i - first_ind as isize;
+                    if ocl_ind >= 0 {
+                        let switching_device = opencl::OclWrapper::current_device_index()
+                            .is_some_and(|cur| cur != ocl_ind as usize);
+                        match opencl::OclWrapper::set_device(ocl_ind as usize, buffers) {
+                            Ok(_) => {
+                                if switching_device {
+                                    CACHED_OPENCL.with(|x| x.borrow_mut().clear());
+                                }
+                                self.next_backend = Some("opencl");
+                                return true;
+                            }
+                            Err(e) => {
+                                log::error!("Failed to set OpenCL device {}: {:?}", name, e);
+                            }
+                        }
                     }
                 }
             } else if name.starts_with("[wgpu]") {
@@ -1632,5 +1701,77 @@ mod timing_probe_tests {
         assert!(stab.stab_data.contains_key(&1000));
         assert_eq!(stab.next_backend, Some("wgpu"));
         assert!(matches!(stab.initialized_backend, BackendType::Wgpu(12345)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_caller_thread_gpu_caches_counted_returns_zero_when_empty() {
+        let cleared = std::thread::spawn(clear_caller_thread_gpu_caches_counted)
+            .join()
+            .unwrap();
+        assert_eq!(cleared, (0, 0));
+    }
+
+    #[cfg(feature = "use-opencl")]
+    #[test]
+    fn can_reuse_opencl_device_matches_index_and_active_context() {
+        let gpu_list = vec![
+            "[wgpu] Adapter0 (Vulkan)".to_string(),
+            "[OpenCL] PlatformA Device0: OpenCL 3.0".to_string(),
+            "[OpenCL] PlatformB Device1: OpenCL 3.0".to_string(),
+        ];
+
+        assert!(Stabilization::can_reuse_opencl_device(&gpu_list, 1, true, |idx| idx == 0));
+        assert!(Stabilization::can_reuse_opencl_device(&gpu_list, 2, true, |idx| idx == 1));
+        assert!(!Stabilization::can_reuse_opencl_device(&gpu_list, 1, true, |_| false));
+        assert!(!Stabilization::can_reuse_opencl_device(&gpu_list, 0, true, |_| true));
+        assert!(!Stabilization::can_reuse_opencl_device(&gpu_list, 3, true, |_| true));
+        assert!(!Stabilization::can_reuse_opencl_device(&gpu_list, -1, true, |_| true));
+        assert!(!Stabilization::can_reuse_opencl_device(&gpu_list, 1, false, |_| true));
+    }
+
+    #[cfg(feature = "use-opencl")]
+    #[ignore = "requires an OpenCL GPU"]
+    #[serial_test::serial]
+    #[test]
+    fn clear_caller_thread_gpu_caches_counted_releases_opencl_entries_on_worker_thread() {
+        std::thread::spawn(|| {
+            let mut input = vec![0u8; 64 * 64 * 4];
+            let mut output = vec![0u8; 64 * 64 * 4];
+            let buffers = Buffers {
+                input: BufferDescription {
+                    size: (64, 64, 256),
+                    data: BufferSource::Cpu { buffer: &mut input },
+                    ..Default::default()
+                },
+                output: BufferDescription {
+                    size: (64, 64, 256),
+                    data: BufferSource::Cpu { buffer: &mut output },
+                    ..Default::default()
+                },
+            };
+            opencl::OclWrapper::set_device(0, &buffers)
+                .expect("set_device must succeed on OpenCL GPU");
+            let mut stab = Stabilization::default();
+            stab.share_wgpu_instances = true;
+            stab.init_size((64, 64), (64, 64));
+            stab.next_backend = Some("opencl");
+            stab.init_backends::<RGBA8>(0, None, &buffers);
+            assert!(
+                matches!(stab.initialized_backend, BackendType::OpenCL(_)),
+                "expected OpenCL backend initialization"
+            );
+
+            let (ocl_cleared, wgpu_cleared) = clear_caller_thread_gpu_caches_counted();
+            assert!(ocl_cleared >= 1, "expected cached OpenCL entry to be cleared");
+            assert_eq!(wgpu_cleared, 0);
+            assert_eq!(clear_caller_thread_gpu_caches_counted(), (0, 0));
+        })
+        .join()
+        .unwrap();
     }
 }

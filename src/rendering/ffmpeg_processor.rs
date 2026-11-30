@@ -347,12 +347,76 @@ pub(super) fn next_decoder_attempt(index: i32, rendered_frames: usize, error: &F
     None
 }
 
+fn use_single_nvdec_decode_thread(
+    is_windows: bool,
+    video_export: bool,
+    hw_backend: &str,
+    codec_id: codec::Id,
+    pix_fmt: ffi::AVPixelFormat,
+    width: i32,
+    height: i32,
+) -> bool {
+    is_windows
+        && video_export
+        && hw_backend == "cuda"
+        && codec_id == codec::Id::HEVC
+        && pix_fmt == ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE
+        && width > 0
+        && height > 0
+        && i64::from(width) * i64::from(height) > 4096 * 2160
+}
+
+fn resolve_nvdec_selected_format(selected: ffi::AVPixelFormat) -> ffi::AVPixelFormat {
+    if selected == ffi::AVPixelFormat::AV_PIX_FMT_CUDA {
+        selected
+    } else {
+        // Reject silent single-thread software fallback so FFmpeg reports a decode error
+        // and the export retry loop reopens a five-thread software decoder.
+        ::log::warn!(
+            target: "video.codec",
+            "NVDEC format unavailable (selected={selected:?}); rejecting single-thread software fallback to trigger software decode retry"
+        );
+        ffi::AVPixelFormat::AV_PIX_FMT_NONE
+    }
+}
+
+unsafe extern "C" fn nvdec_format_or_retry(
+    ctx: *mut ffi::AVCodecContext,
+    formats: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    let selected = unsafe { ffi::avcodec_default_get_format(ctx, formats) };
+    resolve_nvdec_selected_format(selected)
+}
+
 impl<'a> FfmpegProcessor<'a> {
     pub fn from_file(
+        url: &str,
+        gpu_decoding: bool,
+        gpu_decoder_index: usize,
+        decoder_options: Option<Dictionary>,
+    ) -> Result<Self, FFmpegError> {
+        Self::open(url, gpu_decoding, gpu_decoder_index, decoder_options, false)
+    }
+
+    /// Opens an input stream for export rendering. Callers must handle
+    /// `FFmpegError::GPUDecodingFailed` by retrying with software decoding
+    /// (`gpu_decoding = false`), because large Windows HEVC Main 10 NVDEC exports
+    /// use one decode thread and reject silent software fallback in `get_format`.
+    pub(super) fn from_file_for_render(
+        url: &str,
+        gpu_decoding: bool,
+        gpu_decoder_index: usize,
+        decoder_options: Dictionary,
+    ) -> Result<Self, FFmpegError> {
+        Self::open(url, gpu_decoding, gpu_decoder_index, Some(decoder_options), true)
+    }
+
+    fn open(
         url: &str,
         mut gpu_decoding: bool,
         gpu_decoder_index: usize,
         mut decoder_options: Option<Dictionary>,
+        video_export: bool,
     ) -> Result<Self, FFmpegError> {
         let mut file = FfmpegPathWrapper::new(url, false)
             .map_err(|e| FFmpegError::CannotOpenInputFile((url.to_string(), e)))?;
@@ -437,11 +501,6 @@ impl<'a> FfmpegProcessor<'a> {
                 return Err(FFmpegError::DecoderNotFound);
             }
         }
-        decoder_ctx.set_threading(ffmpeg_next::threading::Config {
-            kind: ffmpeg_next::threading::Type::Frame,
-            count: 5,
-        });
-
         let codec = decoder_ctx.codec().ok_or(FFmpegError::DecoderNotFound)?;
 
         // ProRes has no real hardware video decoder outside Apple Silicon, which
@@ -477,6 +536,33 @@ impl<'a> FfmpegProcessor<'a> {
             hw_backend = hw.2;
         }
         gpu_decoding = !hw_backend.is_empty();
+
+        let ctx = unsafe { &mut *decoder_ctx.as_mut_ptr() };
+        let threads = if use_single_nvdec_decode_thread(
+            cfg!(target_os = "windows"),
+            video_export,
+            &hw_backend,
+            codec.id(),
+            ctx.pix_fmt,
+            ctx.width,
+            ctx.height,
+        ) {
+            // FFmpeg reserves an extra full-size NVDEC surface for each frame thread.
+            ctx.get_format = Some(nvdec_format_or_retry);
+            ::log::debug!(
+                target: "video.codec",
+                "Using one decode thread for large HEVC Main 10 NVDEC export ({}x{})",
+                ctx.width,
+                ctx.height
+            );
+            1
+        } else {
+            5
+        };
+        decoder_ctx.set_threading(ffmpeg_next::threading::Config {
+            kind: ffmpeg_next::threading::Type::Frame,
+            count: threads,
+        });
 
         Ok(Self {
             _file: file,
@@ -1176,6 +1262,68 @@ impl<'a> FfmpegProcessor<'a> {
 #[cfg(test)]
 mod decode_fallback_tests {
     use super::*;
+
+    #[test]
+    fn decode_fallback_low_buffer_nvdec_requests_software_retry() {
+        ffmpeg_next::init().unwrap();
+        let codec = codec::decoder::find(codec::Id::HEVC).unwrap();
+        let mut ctx = codec::context::Context::new_with_codec(codec);
+        let sw = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE;
+        let offered = [sw, ffi::AVPixelFormat::AV_PIX_FMT_NONE];
+        unsafe {
+            assert_eq!(ffi::avcodec_default_get_format(ctx.as_mut_ptr(), offered.as_ptr()), sw);
+            assert_eq!(nvdec_format_or_retry(ctx.as_mut_ptr(), offered.as_ptr()), ffi::AVPixelFormat::AV_PIX_FMT_NONE);
+        }
+    }
+
+    #[test]
+    fn decode_fallback_resolve_nvdec_selected_format_keeps_cuda_and_rejects_sw() {
+        assert_eq!(
+            resolve_nvdec_selected_format(ffi::AVPixelFormat::AV_PIX_FMT_CUDA),
+            ffi::AVPixelFormat::AV_PIX_FMT_CUDA
+        );
+        assert_eq!(
+            resolve_nvdec_selected_format(ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE),
+            ffi::AVPixelFormat::AV_PIX_FMT_NONE
+        );
+        assert_eq!(
+            resolve_nvdec_selected_format(ffi::AVPixelFormat::AV_PIX_FMT_NONE),
+            ffi::AVPixelFormat::AV_PIX_FMT_NONE
+        );
+    }
+
+    #[test]
+    fn decode_fallback_single_nvdec_thread_policy_boundaries() {
+        let hevc = codec::Id::HEVC;
+        let p10 = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE;
+
+        assert!(use_single_nvdec_decode_thread(true, true, "cuda", hevc, p10, 6240, 4160));
+        assert!(use_single_nvdec_decode_thread(true, true, "cuda", hevc, p10, 4097, 2160));
+
+        // Exact DCI 4K threshold and smaller frames keep default multi-thread decoding.
+        assert!(!use_single_nvdec_decode_thread(true, true, "cuda", hevc, p10, 4096, 2160));
+        assert!(!use_single_nvdec_decode_thread(true, true, "cuda", hevc, p10, 3840, 2160));
+        assert!(!use_single_nvdec_decode_thread(true, true, "cuda", hevc, p10, 0, 4160));
+        assert!(!use_single_nvdec_decode_thread(true, true, "cuda", hevc, p10, 6240, 0));
+        assert!(!use_single_nvdec_decode_thread(true, true, "cuda", hevc, p10, -6240, -4160));
+
+        // Platform, export mode, hw backend, codec, and pixel format gates.
+        assert!(!use_single_nvdec_decode_thread(false, true, "cuda", hevc, p10, 6240, 4160));
+        assert!(!use_single_nvdec_decode_thread(true, false, "cuda", hevc, p10, 6240, 4160));
+        for backend in ["d3d11va", "d3d12va", ""] {
+            assert!(!use_single_nvdec_decode_thread(true, true, backend, hevc, p10, 6240, 4160), "{backend}");
+        }
+        for other_codec in [codec::Id::H264, codec::Id::AV1] {
+            assert!(!use_single_nvdec_decode_thread(true, true, "cuda", other_codec, p10, 6240, 4160), "{other_codec:?}");
+        }
+        for other_fmt in [
+            ffi::AVPixelFormat::AV_PIX_FMT_YUV420P,
+            ffi::AVPixelFormat::AV_PIX_FMT_YUV422P10LE,
+            ffi::AVPixelFormat::AV_PIX_FMT_NONE,
+        ] {
+            assert!(!use_single_nvdec_decode_thread(true, true, "cuda", hevc, other_fmt, 6240, 4160), "{other_fmt:?}");
+        }
+    }
 
     #[test]
     fn output_errors_do_not_retry_decoders() {

@@ -40,7 +40,8 @@ use crate::stabilization::KernelParams;
 use crate::stabilization::distortion_models::DistortionModel;
 use ocl::core::{GlTextureTarget, ImageDescriptor, MemObjectType};
 use ocl::*;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
 use std::ops::DerefMut;
 
 pub struct OclWrapper {
@@ -60,16 +61,75 @@ pub struct OclWrapper {
     buf_matrices: Buffer<f32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SurfaceInteropKey {
+    Cpu,
+    OpenGL(usize),
+    #[cfg(target_os = "windows")]
+    DirectX11(usize),
+}
+
+impl SurfaceInteropKey {
+    fn from_buffers(buffers: Option<&Buffers>) -> Self {
+        match buffers.map(|b| &b.input.data) {
+            Some(BufferSource::OpenGL { context, .. }) => Self::OpenGL(*context as usize),
+            #[cfg(target_os = "windows")]
+            Some(BufferSource::DirectX11 { device, .. }) => Self::DirectX11(*device as usize),
+            _ => Self::Cpu,
+        }
+    }
+
+    fn same_interop_kind(self, other: Self) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+}
+
+struct ContextCache<T> {
+    device_index: Option<usize>,
+    contexts: HashMap<SurfaceInteropKey, T>,
+}
+
+impl<T> Default for ContextCache<T> {
+    fn default() -> Self {
+        Self {
+            device_index: None,
+            contexts: HashMap::new(),
+        }
+    }
+}
+
+impl<T> ContextCache<T> {
+    fn has(&self, device_index: usize, surface_key: SurfaceInteropKey) -> bool {
+        self.device_index == Some(device_index) && self.contexts.contains_key(&surface_key)
+    }
+
+    fn get(&self, surface_key: SurfaceInteropKey) -> Option<&T> {
+        self.contexts.get(&surface_key)
+    }
+
+    fn insert(&mut self, device_index: usize, surface_key: SurfaceInteropKey, value: T) {
+        if self.device_index != Some(device_index) {
+            self.contexts.clear();
+            self.device_index = Some(device_index);
+        } else {
+            // Keep sibling surface kinds (e.g. Cpu export vs DirectX11/OpenGL preview) while
+            // replacing any stale handle of the same interop kind.
+            self.contexts.retain(|k, _| !k.same_interop_kind(surface_key));
+        }
+        self.contexts.insert(surface_key, value);
+    }
+}
+
 pub struct CtxWrapper {
     pub device: Device,
     pub context: Context,
     pub platform: Platform,
-
-    pub surface_checksum: u32,
 }
 
 lazy_static::lazy_static! {
-    static ref CONTEXT: RwLock<Option<CtxWrapper>> = RwLock::new(None);
+    static ref CONTEXT: RwLock<ContextCache<CtxWrapper>> = RwLock::new(ContextCache::default());
+    // Lock order: always acquire CONTEXT_INIT_LOCK before CONTEXT.write(); never lock CONTEXT_INIT_LOCK while holding CONTEXT.
+    static ref CONTEXT_INIT_LOCK: Mutex<()> = Mutex::new(());
 }
 
 const EXCLUSIONS: &[&'static str] = &["Microsoft Basic Render Driver"];
@@ -96,39 +156,61 @@ impl OclWrapper {
         props
     }
 
-    pub fn list_devices() -> Vec<ProcessingDeviceInfo> {
-        let devices = std::panic::catch_unwind(|| -> Vec<ProcessingDeviceInfo> {
-            let mut ret = Vec::new();
-            for p in Platform::list() {
-                if let Ok(devs) =
-                    Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator()))
-                {
-                    ret.extend(devs.into_iter().filter_map(|x| {
-                        let platform_name = p.name().ok()?;
-                        let display_name = x.name().ok()?;
-                        let vendor = x.vendor().unwrap_or_default();
-                        let version = x.version().ok()?;
-                        let device_type = match x.info(ocl::core::DeviceInfo::HostUnifiedMemory) {
-                            Ok(ocl::core::DeviceInfoResult::HostUnifiedMemory(true)) => {
-                                ProcessingDeviceType::Integrated
-                            }
-                            Ok(ocl::core::DeviceInfoResult::HostUnifiedMemory(false)) => {
-                                ProcessingDeviceType::Discrete
-                            }
-                            _ => ProcessingDeviceType::Unknown,
-                        };
-                        Some(ProcessingDeviceInfo::new(
-                            format!("[OpenCL] {platform_name} {display_name}: {version}"),
-                            display_name,
-                            vendor,
-                            device_type,
-                            "opencl",
-                        ))
-                    }));
+    fn enumerate_devices() -> Vec<(Platform, Device)> {
+        let mut devices = Vec::new();
+        for p in Platform::list() {
+            let Ok(platform_name) = p.name() else {
+                continue;
+            };
+            if let Ok(devs) =
+                Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator()))
+            {
+                for d in devs {
+                    let Ok(display_name) = d.name() else {
+                        continue;
+                    };
+                    if d.version().is_err() {
+                        continue;
+                    }
+                    if EXCLUSIONS
+                        .iter()
+                        .any(|x| display_name.contains(x) || platform_name.contains(x))
+                    {
+                        continue;
+                    }
+                    devices.push((p, d));
                 }
             }
-            ret.drain(..)
-                .filter(|x| !EXCLUSIONS.iter().any(|e| x.list_name.contains(e)))
+        }
+        devices
+    }
+
+    pub fn list_devices() -> Vec<ProcessingDeviceInfo> {
+        let devices = std::panic::catch_unwind(|| -> Vec<ProcessingDeviceInfo> {
+            Self::enumerate_devices()
+                .into_iter()
+                .filter_map(|(p, x)| {
+                    let platform_name = p.name().ok()?;
+                    let display_name = x.name().ok()?;
+                    let vendor = x.vendor().unwrap_or_default();
+                    let version = x.version().ok()?;
+                    let device_type = match x.info(ocl::core::DeviceInfo::HostUnifiedMemory) {
+                        Ok(ocl::core::DeviceInfoResult::HostUnifiedMemory(true)) => {
+                            ProcessingDeviceType::Integrated
+                        }
+                        Ok(ocl::core::DeviceInfoResult::HostUnifiedMemory(false)) => {
+                            ProcessingDeviceType::Discrete
+                        }
+                        _ => ProcessingDeviceType::Unknown,
+                    };
+                    Some(ProcessingDeviceInfo::new(
+                        format!("[OpenCL] {platform_name} {display_name}: {version}"),
+                        display_name,
+                        vendor,
+                        device_type,
+                        "opencl",
+                    ))
+                })
                 .collect()
         });
         match devices {
@@ -149,56 +231,87 @@ impl OclWrapper {
     }
     pub fn get_info() -> Option<String> {
         let lock = CONTEXT.read();
-        if let Some(ref ctx) = *lock {
-            ctx.device.name().ok()
-        } else {
-            None
-        }
+        lock.contexts
+            .get(&SurfaceInteropKey::Cpu)
+            .or_else(|| lock.contexts.values().next())
+            .and_then(|ctx| ctx.device.name().ok())
+    }
+
+    pub fn current_device_index() -> Option<usize> {
+        CONTEXT.read().device_index
+    }
+
+    pub fn has_active_context(index: usize, buffers: &Buffers) -> bool {
+        let surface_key = SurfaceInteropKey::from_buffers(Some(buffers));
+        CONTEXT.read().has(index, surface_key)
+    }
+
+    fn create_and_store_context_locked(
+        index: usize,
+        buffers: Option<&Buffers>,
+        surface_key: SurfaceInteropKey,
+    ) -> ocl::Result<(Device, Context)> {
+        let devices = Self::enumerate_devices();
+        let Some((p, d)) = devices.get(index).copied() else {
+            return Err(ocl::BufferCmdError::MapUnavailable.into());
+        };
+
+        ::log::debug!(
+            "OpenCL Platform: {}, Device: {} {} (index={}, surface={:?})",
+            p.name()?,
+            d.vendor()?,
+            d.name()?,
+            index,
+            surface_key
+        );
+
+        let context = Context::builder()
+            .properties(Self::get_properties(buffers))
+            .platform(p)
+            .devices(d)
+            .build()?;
+
+        let ret_context = context.clone();
+        CONTEXT.write().insert(
+            index,
+            surface_key,
+            CtxWrapper {
+                device: d,
+                context,
+                platform: p,
+            },
+        );
+        Ok((d, ret_context))
     }
 
     pub fn set_device(index: usize, buffers: &Buffers) -> ocl::Result<()> {
-        let mut i = 0;
-        for p in Platform::list() {
-            if let Ok(devs) =
-                Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator()))
-            {
-                for d in devs {
-                    if EXCLUSIONS
-                        .iter()
-                        .any(|x| d.name().unwrap_or_default().contains(x))
-                    {
-                        continue;
-                    }
-                    if i == index {
-                        ::log::debug!(
-                            "OpenCL Platform: {}, Device: {} {}",
-                            p.name()?,
-                            d.vendor()?,
-                            d.name()?
-                        );
-
-                        let context = Context::builder()
-                            .properties(Self::get_properties(Some(buffers)))
-                            .platform(p)
-                            .devices(d)
-                            .build()?;
-
-                        *CONTEXT.write() = Some(CtxWrapper {
-                            device: d,
-                            context,
-                            platform: p,
-                            surface_checksum: buffers.get_checksum(),
-                        });
-                        return Ok(());
-                    }
-                    i += 1;
-                }
-            }
+        let surface_key = SurfaceInteropKey::from_buffers(Some(buffers));
+        if CONTEXT.read().has(index, surface_key) {
+            ::log::debug!(
+                target: "gpu",
+                "Reusing OpenCL context: index={}, surface={:?}",
+                index,
+                surface_key
+            );
+            return Ok(());
         }
-        Err(ocl::BufferCmdError::MapUnavailable.into())
+
+        let _init_guard = CONTEXT_INIT_LOCK.lock();
+        if CONTEXT.read().has(index, surface_key) {
+            ::log::debug!(
+                target: "gpu",
+                "Reusing OpenCL context: index={}, surface={:?}",
+                index,
+                surface_key
+            );
+            return Ok(());
+        }
+
+        Self::create_and_store_context_locked(index, Some(buffers), surface_key)?;
+        Ok(())
     }
 
-    pub fn initialize_context(buffers: Option<&Buffers>) -> ocl::Result<(String, String)> {
+    fn initialize_context_locked(buffers: Option<&Buffers>) -> ocl::Result<(String, String)> {
         // List all devices
         Platform::list().iter().for_each(|p| {
             if let Ok(devs) =
@@ -215,8 +328,7 @@ impl OclWrapper {
             }
         });
 
-        let mut platform = None;
-        let mut device = None;
+        let devices = Self::enumerate_devices();
         let preference = [
             "nvidia",
             "quadro",
@@ -226,51 +338,52 @@ impl OclWrapper {
             "accelerated parallel processing",
             "graphics",
         ];
-        'outer: for pref in preference {
-            for p in Platform::list() {
-                if let Ok(devs) =
-                    Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator()))
-                {
-                    for d in devs.iter() {
-                        let name = format!(
-                            "{} {}",
-                            p.name().unwrap_or_default(),
-                            d.name().unwrap_or_default()
-                        );
-                        if name.to_ascii_lowercase().contains(pref) {
-                            platform = Some(p);
-                            device = Some(*d);
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
-        if device.is_none() {
+        let mut selected = preference.iter().find_map(|pref| {
+            devices.iter().enumerate().find_map(|(idx, (p, d))| {
+                let name = format!(
+                    "{} {}",
+                    p.name().unwrap_or_default(),
+                    d.name().unwrap_or_default()
+                );
+                name.to_ascii_lowercase().contains(pref).then_some((idx, *p, *d))
+            })
+        });
+        if selected.is_none() {
             // Try first GPU
-            'outer2: for p in Platform::list() {
-                if let Ok(devs) =
-                    Device::list(p, Some(ocl::flags::DeviceType::new().gpu().accelerator()))
+            selected = devices.iter().enumerate().find_map(|(idx, (p, d))| {
+                if let Ok(ocl::core::DeviceInfoResult::Type(typ)) =
+                    d.info(ocl::core::DeviceInfo::Type)
                 {
-                    for d in devs.iter() {
-                        if let Ok(ocl::core::DeviceInfoResult::Type(typ)) =
-                            d.info(ocl::core::DeviceInfo::Type)
-                        {
-                            if typ == ocl::DeviceType::GPU {
-                                platform = Some(p);
-                                device = Some(*d);
-                                break 'outer2;
-                            }
-                        }
+                    if typ == ocl::DeviceType::GPU {
+                        return Some((idx, *p, *d));
                     }
                 }
-            }
+                None
+            });
         }
-        if device.is_none() {
+        let Some((index, platform, device)) = selected else {
             return Err(ocl::BufferCmdError::MapUnavailable.into());
+        };
+
+        let name = format!("{} {}", device.vendor()?, device.name()?);
+        let list_name = format!(
+            "[OpenCL] {} {}: {}",
+            platform.name()?,
+            device.name()?,
+            device.version()?
+        );
+
+        let surface_key = SurfaceInteropKey::from_buffers(buffers);
+        if CONTEXT.read().has(index, surface_key) {
+            ::log::debug!(
+                target: "gpu",
+                "Reusing OpenCL context: index={}, surface={:?}",
+                index,
+                surface_key
+            );
+            return Ok((name, list_name));
         }
-        let platform = platform.unwrap();
-        let device = device.unwrap();
+
         ::log::debug!(
             "OpenCL Platform: {}, ext: {:?} Device: {} {}",
             platform.name()?,
@@ -285,22 +398,49 @@ impl OclWrapper {
             .devices(device)
             .build()?;
 
-        let name = format!("{} {}", device.vendor()?, device.name()?);
-        let list_name = format!(
-            "[OpenCL] {} {}: {}",
-            platform.name()?,
-            device.name()?,
-            device.version()?
+        CONTEXT.write().insert(
+            index,
+            surface_key,
+            CtxWrapper {
+                device,
+                context,
+                platform,
+            },
         );
 
-        *CONTEXT.write() = Some(CtxWrapper {
-            device,
-            context,
-            platform,
-            surface_checksum: buffers.map(|x| x.get_checksum()).unwrap_or_default(),
-        });
-
         Ok((name, list_name))
+    }
+
+    pub fn initialize_context(buffers: Option<&Buffers>) -> ocl::Result<(String, String)> {
+        let _init_guard = CONTEXT_INIT_LOCK.lock();
+        Self::initialize_context_locked(buffers)
+    }
+
+    fn ensure_context_for_buffers(buffers: &Buffers) -> ocl::Result<(Device, Context)> {
+        let surface_key = SurfaceInteropKey::from_buffers(Some(buffers));
+        if let Some(entry) = CONTEXT.read().get(surface_key) {
+            return Ok((entry.device, entry.context.clone()));
+        }
+
+        let _init_guard = CONTEXT_INIT_LOCK.lock();
+        let selected_index = {
+            let cache = CONTEXT.read();
+            if let Some(entry) = cache.get(surface_key) {
+                return Ok((entry.device, entry.context.clone()));
+            }
+            cache.device_index
+        };
+
+        if let Some(index) = selected_index {
+            Self::create_and_store_context_locked(index, Some(buffers), surface_key)
+        } else {
+            Self::initialize_context_locked(Some(buffers))?;
+            let cache = CONTEXT.read();
+            let entry = cache
+                .get(surface_key)
+                .ok_or_else(|| ocl::Error::from(ocl::BufferCmdError::MapUnavailable))?;
+            Ok((entry.device, entry.context.clone()))
+        }
     }
 
     pub fn new(
@@ -362,258 +502,255 @@ impl OclWrapper {
             );
         }
 
-        {
-            let ctx = CONTEXT.read();
-            let context_initialized = ctx.is_some();
-            if !context_initialized
-                || ctx.as_ref().unwrap().surface_checksum != buffers.get_checksum()
-            {
-                drop(ctx);
-                Self::initialize_context(Some(buffers))?;
-            }
-        }
-        let mut lock = CONTEXT.write();
-        if let Some(ref mut ctx) = *lock {
-            let mut ocl_queue = Queue::new(&ctx.context, ctx.device, None)?;
+        let (mut device, mut context) = Self::ensure_context_for_buffers(buffers)?;
+        let mut ocl_queue = Queue::new(&context, device, None)?;
 
-            let in_desc = ImageDescriptor::new(
-                MemObjectType::Image2d,
-                buffers.input.size.0,
-                buffers.input.size.1,
-                1,
-                1,
-                buffers.input.size.2,
-                0,
-                None,
-            );
-            let out_desc = ImageDescriptor::new(
-                MemObjectType::Image2d,
-                buffers.output.size.0,
-                buffers.output.size.1,
-                1,
-                1,
-                buffers.output.size.2,
-                0,
-                None,
-            );
+        let in_desc = ImageDescriptor::new(
+            MemObjectType::Image2d,
+            buffers.input.size.0,
+            buffers.input.size.1,
+            1,
+            1,
+            buffers.input.size.2,
+            0,
+            None,
+        );
+        let out_desc = ImageDescriptor::new(
+            MemObjectType::Image2d,
+            buffers.output.size.0,
+            buffers.output.size.1,
+            1,
+            1,
+            buffers.output.size.2,
+            0,
+            None,
+        );
 
-            let mut resolve_texture =
-                |buf: &BufferDescription,
-                 is_in: bool,
-                 ocl_queue: &mut Queue,
-                 desc: ImageDescriptor,
-                 _other_img: Option<&(ocl::Image<u8>, u64)>|
-                 -> ocl::Result<(Buffer<u8>, Option<(ocl::Image<u8>, u64)>)> {
-                    match &buf.data {
-                        BufferSource::Cpu { buffer } => {
-                            let flags = if is_in {
-                                MemFlags::new().read_only().host_write_only()
-                            } else {
-                                MemFlags::new()
-                                    .write_only()
-                                    .host_read_only()
-                                    .alloc_host_ptr()
-                            };
-                            Ok((
-                                Buffer::builder()
-                                    .queue(ocl_queue.clone())
-                                    .len(buffer.len())
-                                    .flags(flags)
-                                    .build()?,
-                                None,
-                            ))
+        let resolve_texture =
+            |buf: &BufferDescription,
+             is_in: bool,
+             device: &mut Device,
+             context: &mut Context,
+             ocl_queue: &mut Queue,
+             desc: ImageDescriptor,
+             _other_img: Option<&(ocl::Image<u8>, u64)>|
+             -> ocl::Result<(Buffer<u8>, Option<(ocl::Image<u8>, u64)>)> {
+                match &buf.data {
+                    BufferSource::Cpu { buffer } => {
+                        let flags = if is_in {
+                            MemFlags::new().read_only().host_write_only()
+                        } else {
+                            MemFlags::new()
+                                .write_only()
+                                .host_read_only()
+                                .alloc_host_ptr()
+                        };
+                        Ok((
+                            Buffer::builder()
+                                .queue(ocl_queue.clone())
+                                .len(buffer.len())
+                                .flags(flags)
+                                .build()?,
+                            None,
+                        ))
+                    }
+                    BufferSource::OpenCL { queue, .. } => {
+                        if !queue.is_null() {
+                            let queue_core =
+                                unsafe { core::CommandQueue::from_raw_copied_ptr(*queue) };
+                            let device_core = queue_core.device()?;
+                            let context_core = queue_core.context()?;
+                            *device.deref_mut() = device_core;
+                            *context.deref_mut() = context_core;
+
+                            *ocl_queue = Queue::new(context, *device, None)?;
+                            *ocl_queue.deref_mut() = queue_core;
                         }
-                        BufferSource::OpenCL { queue, .. } => {
-                            if !queue.is_null() {
-                                let queue_core =
-                                    unsafe { core::CommandQueue::from_raw_copied_ptr(*queue) };
-                                let device_core = queue_core.device()?;
-                                let context_core = queue_core.context()?;
-                                *ctx.device.deref_mut() = device_core;
-                                *ctx.context.deref_mut() = context_core;
+                        let flags = if is_in {
+                            MemFlags::new().read_only().host_no_access()
+                        } else {
+                            MemFlags::new().read_write().host_no_access()
+                        };
+                        Ok((
+                            Buffer::builder()
+                                .queue(ocl_queue.clone())
+                                .len(buf.size.1 * buf.size.2)
+                                .flags(flags)
+                                .build()?,
+                            None,
+                        ))
+                    }
+                    BufferSource::OpenGL { texture, .. } => {
+                        let flags = if is_in {
+                            MemFlags::new().read_only()
+                        } else {
+                            MemFlags::new().write_only()
+                        };
 
-                                *ocl_queue = Queue::new(&ctx.context, ctx.device, None)?;
-                                *ocl_queue.deref_mut() = queue_core;
-                            }
-                            let flags = if is_in {
-                                MemFlags::new().read_only().host_no_access()
-                            } else {
-                                MemFlags::new().read_write().host_no_access()
-                            };
-                            Ok((
-                                Buffer::builder()
-                                    .queue(ocl_queue.clone())
-                                    .len(buf.size.1 * buf.size.2)
-                                    .flags(flags)
-                                    .build()?,
-                                None,
-                            ))
-                        }
-                        BufferSource::OpenGL { texture, .. } => {
-                            let flags = if is_in {
-                                MemFlags::new().read_only()
-                            } else {
-                                MemFlags::new().write_only()
-                            };
+                        let img = Image::from_gl_texture(
+                            ocl_queue.clone(),
+                            flags,
+                            desc,
+                            GlTextureTarget::GlTexture2d,
+                            0,
+                            *texture,
+                        )?;
 
-                            let img = Image::from_gl_texture(
+                        let flags = if is_in {
+                            MemFlags::new().read_only().host_no_access()
+                        } else {
+                            MemFlags::new().read_write().host_no_access()
+                        };
+
+                        Ok((
+                            Buffer::builder()
+                                .queue(ocl_queue.clone())
+                                .len(buf.size.1 * buf.size.2)
+                                .flags(flags)
+                                .build()?,
+                            Some((img, *texture as u64)),
+                        ))
+                    }
+                    #[cfg(target_os = "windows")]
+                    BufferSource::DirectX11 { texture, .. } => {
+                        if is_in {
+                            let img = Image::from_d3d11_texture2d(
                                 ocl_queue.clone(),
-                                flags,
+                                MemFlags::new().read_only(),
                                 desc,
-                                GlTextureTarget::GlTexture2d,
-                                0,
                                 *texture,
+                                0,
                             )?;
-
-                            let flags = if is_in {
-                                MemFlags::new().read_only().host_no_access()
-                            } else {
-                                MemFlags::new().read_write().host_no_access()
-                            };
-
                             Ok((
                                 Buffer::builder()
                                     .queue(ocl_queue.clone())
-                                    .len(buf.size.1 * buf.size.2)
-                                    .flags(flags)
+                                    .len(img.pixel_count() * params.bytes_per_pixel as usize)
+                                    .flags(MemFlags::new().read_only().host_no_access())
                                     .build()?,
                                 Some((img, *texture as u64)),
                             ))
+                        } else {
+                            let img = match &buffers.input.data {
+                                BufferSource::DirectX11 {
+                                    texture: in_texture,
+                                    ..
+                                } if *texture == *in_texture => {
+                                    Some((_other_img.unwrap().0.clone(), *texture as u64))
+                                }
+                                _ => Some((
+                                    Image::from_d3d11_texture2d(
+                                        ocl_queue.clone(),
+                                        MemFlags::new().write_only(),
+                                        desc,
+                                        *texture,
+                                        0,
+                                    )?,
+                                    *texture as u64,
+                                )),
+                            };
+                            Ok((
+                                Buffer::builder()
+                                    .queue(ocl_queue.clone())
+                                    .len(
+                                        img.as_ref().unwrap().0.pixel_count()
+                                            * params.bytes_per_pixel as usize,
+                                    )
+                                    .flags(MemFlags::new().read_write().host_no_access())
+                                    .build()?,
+                                img,
+                            ))
                         }
-                        #[cfg(target_os = "windows")]
-                        BufferSource::DirectX11 { texture, .. } => {
-                            if is_in {
-                                let img = Image::from_d3d11_texture2d(
-                                    ocl_queue.clone(),
-                                    MemFlags::new().read_only(),
-                                    desc,
-                                    *texture,
-                                    0,
-                                )?;
-                                Ok((
-                                    Buffer::builder()
-                                        .queue(ocl_queue.clone())
-                                        .len(img.pixel_count() * params.bytes_per_pixel as usize)
-                                        .flags(MemFlags::new().read_only().host_no_access())
-                                        .build()?,
-                                    Some((img, *texture as u64)),
-                                ))
-                            } else {
-                                let img = match &buffers.input.data {
-                                    BufferSource::DirectX11 {
-                                        texture: in_texture,
-                                        ..
-                                    } if *texture == *in_texture => {
-                                        Some((_other_img.unwrap().0.clone(), *texture as u64))
-                                    }
-                                    _ => Some((
-                                        Image::from_d3d11_texture2d(
-                                            ocl_queue.clone(),
-                                            MemFlags::new().write_only(),
-                                            desc,
-                                            *texture,
-                                            0,
-                                        )?,
-                                        *texture as u64,
-                                    )),
-                                };
-                                Ok((
-                                    Buffer::builder()
-                                        .queue(ocl_queue.clone())
-                                        .len(
-                                            img.as_ref().unwrap().0.pixel_count()
-                                                * params.bytes_per_pixel as usize,
-                                        )
-                                        .flags(MemFlags::new().read_write().host_no_access())
-                                        .build()?,
-                                    img,
-                                ))
-                            }
-                        }
-                        _ => panic!("Unsupported buffer {:?}", buf.data),
                     }
-                };
-            let (source_buffer, image_src) =
-                resolve_texture(&buffers.input, true, &mut ocl_queue, in_desc, None)?;
-            let (dest_buffer, image_dst) = resolve_texture(
-                &buffers.output,
-                false,
-                &mut ocl_queue,
-                out_desc,
-                image_src.as_ref(),
-            )?;
+                    _ => panic!("Unsupported buffer {:?}", buf.data),
+                }
+            };
+        let (source_buffer, image_src) = resolve_texture(
+            &buffers.input,
+            true,
+            &mut device,
+            &mut context,
+            &mut ocl_queue,
+            in_desc,
+            None,
+        )?;
+        let (dest_buffer, image_dst) = resolve_texture(
+            &buffers.output,
+            false,
+            &mut device,
+            &mut context,
+            &mut ocl_queue,
+            out_desc,
+            image_src.as_ref(),
+        )?;
 
-            let program = Program::builder()
-                .src(&kernel)
-                .devices(ctx.device)
-                .build(&ctx.context)?;
+        let program = Program::builder()
+            .src(&kernel)
+            .devices(device)
+            .build(&context)?;
 
-            let max_matrix_count = 14
-                * if (params.flags & 16) == 16 {
-                    params.width
-                } else {
-                    params.height
-                };
-            let flags = MemFlags::new().read_only().host_write_only();
+        let max_matrix_count = 14
+            * if (params.flags & 16) == 16 {
+                params.width
+            } else {
+                params.height
+            };
+        let flags = MemFlags::new().read_only().host_write_only();
 
-            let buf_params = Buffer::builder()
+        let buf_params = Buffer::builder()
+            .queue(ocl_queue.clone())
+            .flags(flags)
+            .len(std::mem::size_of::<KernelParams>())
+            .build()?;
+        let buf_drawing = Buffer::builder()
+            .queue(ocl_queue.clone())
+            .flags(flags)
+            .len(drawing_len.max(4))
+            .build()?;
+        let buf_matrices = Buffer::builder()
+            .queue(ocl_queue.clone())
+            .flags(flags)
+            .len(max_matrix_count)
+            .build()?;
+        let buf_mesh_data = Buffer::builder()
+            .queue(ocl_queue.clone())
+            .flags(flags)
+            .len(crate::gyro_source::splines::MAX_BUFFER_SIZE)
+            .build()?;
+
+        let mut builder = Kernel::builder();
+        unsafe {
+            builder
+                .program(&program)
+                .name("undistort_image")
                 .queue(ocl_queue.clone())
-                .flags(flags)
-                .len(std::mem::size_of::<KernelParams>())
-                .build()?;
-            let buf_drawing = Buffer::builder()
-                .queue(ocl_queue.clone())
-                .flags(flags)
-                .len(drawing_len.max(4))
-                .build()?;
-            let buf_matrices = Buffer::builder()
-                .queue(ocl_queue.clone())
-                .flags(flags)
-                .len(max_matrix_count)
-                .build()?;
-            let buf_mesh_data = Buffer::builder()
-                .queue(ocl_queue.clone())
-                .flags(flags)
-                .len(crate::gyro_source::splines::MAX_BUFFER_SIZE)
-                .build()?;
-
-            let mut builder = Kernel::builder();
-            unsafe {
-                builder
-                    .program(&program)
-                    .name("undistort_image")
-                    .queue(ocl_queue.clone())
-                    .global_work_size((buffers.output.size.0, buffers.output.size.1))
-                    .disable_arg_type_check()
-                    .arg(&source_buffer)
-                    .arg(&dest_buffer)
-                    .arg(&buf_params)
-                    .arg(&buf_matrices)
-                    .arg(&buf_drawing)
-                    .arg(&buf_mesh_data);
-            }
-
-            let kernel = builder.build()?;
-
-            // Clear the drawing buffer
-            buf_drawing.write(&vec![0u8; buf_drawing.len()]).enq()?;
-
-            Ok(Self {
-                device_name: ctx.device.name().unwrap_or_default(),
-                kernel,
-                queue: ocl_queue,
-                src: source_buffer,
-                dst: dest_buffer,
-                image_src,
-                image_dst,
-                buf_params,
-                buf_drawing,
-                buf_matrices,
-                buf_mesh_data,
-            })
-        } else {
-            Err(ocl::BufferCmdError::AlreadyMapped.into())
+                .global_work_size((buffers.output.size.0, buffers.output.size.1))
+                .disable_arg_type_check()
+                .arg(&source_buffer)
+                .arg(&dest_buffer)
+                .arg(&buf_params)
+                .arg(&buf_matrices)
+                .arg(&buf_drawing)
+                .arg(&buf_mesh_data);
         }
+
+        let kernel = builder.build()?;
+
+        // Clear the drawing buffer
+        buf_drawing.write(&vec![0u8; buf_drawing.len()]).enq()?;
+
+        Ok(Self {
+            device_name: device.name().unwrap_or_default(),
+            kernel,
+            queue: ocl_queue,
+            src: source_buffer,
+            dst: dest_buffer,
+            image_src,
+            image_dst,
+            buf_params,
+            buf_drawing,
+            buf_matrices,
+            buf_mesh_data,
+        })
     }
 
     pub fn undistort_image(
@@ -872,5 +1009,297 @@ pub fn is_buffer_supported(buffers: &Buffers) -> bool {
         BufferSource::CUDABuffer { .. } => false,
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         BufferSource::Metal { .. } | BufferSource::MetalBuffer { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod context_cache_tests {
+    use super::*;
+    use crate::gpu::{BufferDescription, BufferSource, PostAffine};
+
+    #[test]
+    fn surface_interop_key_ignores_cpu_dimensions_and_tracks_interop_handles() {
+        assert_eq!(SurfaceInteropKey::from_buffers(None), SurfaceInteropKey::Cpu);
+
+        let mut y_in = [0u8; 8];
+        let mut y_out = [0u8; 8];
+        let y_cpu = Buffers {
+            input: BufferDescription {
+                size: (6240, 4160, 12480),
+                rect: Some((0, 0, 6240, 4160)),
+                rotation: Some(0.0),
+                data: BufferSource::Cpu { buffer: &mut y_in },
+                flip_h: false,
+                flip_v: false,
+                ..Default::default()
+            },
+            output: BufferDescription {
+                size: (3840, 2160, 7680),
+                data: BufferSource::Cpu { buffer: &mut y_out },
+                ..Default::default()
+            },
+        };
+
+        let mut uv_in = [0u8; 16];
+        let mut uv_out = [0u8; 16];
+        let uv_cpu = Buffers {
+            input: BufferDescription {
+                size: (3120, 2080, 12480),
+                rect: Some((10, 20, 3100, 2040)),
+                rotation: Some(15.0),
+                data: BufferSource::Cpu { buffer: &mut uv_in },
+                post_affine: Some(PostAffine {
+                    rotation_deg: 90.0,
+                    zoom: 1.5,
+                    scale_xy: [1.1, 0.9],
+                    offset_norm: [0.05, -0.05],
+                }),
+                flip_h: true,
+                flip_v: true,
+                ..Default::default()
+            },
+            output: BufferDescription {
+                size: (1920, 1080, 7680),
+                data: BufferSource::Cpu { buffer: &mut uv_out },
+                ..Default::default()
+            },
+        };
+
+        assert_eq!(
+            SurfaceInteropKey::from_buffers(Some(&y_cpu)),
+            SurfaceInteropKey::from_buffers(Some(&uv_cpu))
+        );
+        assert_eq!(SurfaceInteropKey::from_buffers(Some(&y_cpu)), SurfaceInteropKey::Cpu);
+
+        let gl_ctx_a = 0x1000usize as *mut std::ffi::c_void;
+        let gl_ctx_b = 0x2000usize as *mut std::ffi::c_void;
+        let gl_a1 = Buffers {
+            input: BufferDescription {
+                size: (1920, 1080, 7680),
+                data: BufferSource::OpenGL {
+                    texture: 11,
+                    context: gl_ctx_a,
+                },
+                ..Default::default()
+            },
+            output: Default::default(),
+        };
+        let gl_a2 = Buffers {
+            input: BufferDescription {
+                size: (3840, 2160, 15360),
+                data: BufferSource::OpenGL {
+                    texture: 22,
+                    context: gl_ctx_a,
+                },
+                ..Default::default()
+            },
+            output: Default::default(),
+        };
+        let gl_b = Buffers {
+            input: BufferDescription {
+                size: (1920, 1080, 7680),
+                data: BufferSource::OpenGL {
+                    texture: 11,
+                    context: gl_ctx_b,
+                },
+                ..Default::default()
+            },
+            output: Default::default(),
+        };
+        assert_eq!(
+            SurfaceInteropKey::from_buffers(Some(&gl_a1)),
+            SurfaceInteropKey::from_buffers(Some(&gl_a2))
+        );
+        assert_ne!(
+            SurfaceInteropKey::from_buffers(Some(&gl_a1)),
+            SurfaceInteropKey::from_buffers(Some(&gl_b))
+        );
+        assert_ne!(
+            SurfaceInteropKey::from_buffers(Some(&gl_a1)),
+            SurfaceInteropKey::Cpu
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let dx_dev_a = 0x3000usize as *mut std::ffi::c_void;
+            let dx_dev_b = 0x4000usize as *mut std::ffi::c_void;
+            let dx_a1 = Buffers {
+                input: BufferDescription {
+                    size: (1920, 1080, 7680),
+                    data: BufferSource::DirectX11 {
+                        texture: 0x01usize as *mut std::ffi::c_void,
+                        device: dx_dev_a,
+                        device_context: 0x10usize as *mut std::ffi::c_void,
+                    },
+                    ..Default::default()
+                },
+                output: Default::default(),
+            };
+            let dx_a2 = Buffers {
+                input: BufferDescription {
+                    size: (3840, 2160, 15360),
+                    data: BufferSource::DirectX11 {
+                        texture: 0x02usize as *mut std::ffi::c_void,
+                        device: dx_dev_a,
+                        device_context: 0x20usize as *mut std::ffi::c_void,
+                    },
+                    ..Default::default()
+                },
+                output: Default::default(),
+            };
+            let dx_b = Buffers {
+                input: BufferDescription {
+                    size: (1920, 1080, 7680),
+                    data: BufferSource::DirectX11 {
+                        texture: 0x01usize as *mut std::ffi::c_void,
+                        device: dx_dev_b,
+                        device_context: 0x10usize as *mut std::ffi::c_void,
+                    },
+                    ..Default::default()
+                },
+                output: Default::default(),
+            };
+            assert_eq!(
+                SurfaceInteropKey::from_buffers(Some(&dx_a1)),
+                SurfaceInteropKey::from_buffers(Some(&dx_a2))
+            );
+            assert_ne!(
+                SurfaceInteropKey::from_buffers(Some(&dx_a1)),
+                SurfaceInteropKey::from_buffers(Some(&dx_b))
+            );
+            assert_ne!(
+                SurfaceInteropKey::from_buffers(Some(&dx_a1)),
+                SurfaceInteropKey::from_buffers(Some(&gl_a1))
+            );
+        }
+    }
+
+    #[test]
+    fn context_cache_reuses_same_device_coexists_across_surfaces_and_clears_on_device_switch() {
+        let mut cache = ContextCache::<&'static str>::default();
+        assert!(!cache.has(0, SurfaceInteropKey::Cpu));
+
+        cache.insert(0, SurfaceInteropKey::Cpu, "dev0-cpu");
+        assert!(cache.has(0, SurfaceInteropKey::Cpu));
+        assert!(!cache.has(1, SurfaceInteropKey::Cpu));
+        assert_eq!(cache.get(SurfaceInteropKey::Cpu), Some(&"dev0-cpu"));
+
+        cache.insert(0, SurfaceInteropKey::OpenGL(0x100), "dev0-gl-old");
+        assert!(cache.has(0, SurfaceInteropKey::Cpu));
+        assert!(cache.has(0, SurfaceInteropKey::OpenGL(0x100)));
+
+        // Replacing the OpenGL interop handle evicts only the old OpenGL entry and preserves Cpu.
+        cache.insert(0, SurfaceInteropKey::OpenGL(0x200), "dev0-gl-new");
+        assert_eq!(cache.get(SurfaceInteropKey::Cpu), Some(&"dev0-cpu"));
+        assert!(!cache.has(0, SurfaceInteropKey::OpenGL(0x100)));
+        assert_eq!(
+            cache.get(SurfaceInteropKey::OpenGL(0x200)),
+            Some(&"dev0-gl-new")
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            cache.insert(0, SurfaceInteropKey::DirectX11(0x300), "dev0-dx-old");
+            cache.insert(0, SurfaceInteropKey::DirectX11(0x400), "dev0-dx-new");
+            assert_eq!(cache.get(SurfaceInteropKey::Cpu), Some(&"dev0-cpu"));
+            assert!(!cache.has(0, SurfaceInteropKey::DirectX11(0x300)));
+            assert_eq!(
+                cache.get(SurfaceInteropKey::DirectX11(0x400)),
+                Some(&"dev0-dx-new")
+            );
+        }
+
+        // Switching the active device index clears all entries from the prior device.
+        cache.insert(1, SurfaceInteropKey::Cpu, "dev1-cpu");
+        assert!(!cache.has(0, SurfaceInteropKey::Cpu));
+        assert!(!cache.has(1, SurfaceInteropKey::OpenGL(0x200)));
+        assert_eq!(cache.get(SurfaceInteropKey::OpenGL(0x200)), None);
+        assert_eq!(cache.get(SurfaceInteropKey::Cpu), Some(&"dev1-cpu"));
+    }
+
+    #[test]
+    #[ignore = "requires an OpenCL GPU"]
+    #[serial_test::serial]
+    fn opencl_set_device_reuses_context_across_plane_sizes_and_threads() {
+        let mut y_in = vec![0u8; 64];
+        let mut y_out = vec![0u8; 64];
+        let y_buffers = Buffers {
+            input: BufferDescription {
+                size: (6240, 4160, 6240 * 2),
+                data: BufferSource::Cpu { buffer: &mut y_in },
+                ..Default::default()
+            },
+            output: BufferDescription {
+                size: (3840, 2160, 3840 * 2),
+                data: BufferSource::Cpu { buffer: &mut y_out },
+                ..Default::default()
+            },
+        };
+        OclWrapper::set_device(0, &y_buffers).expect("set_device must succeed on OpenCL GPU");
+        let first_ptr = CONTEXT
+            .read()
+            .get(SurfaceInteropKey::Cpu)
+            .expect("Cpu OpenCL context must exist")
+            .context
+            .as_ptr() as usize;
+
+        let mut uv_in = vec![0u8; 64];
+        let mut uv_out = vec![0u8; 64];
+        let uv_buffers = Buffers {
+            input: BufferDescription {
+                size: (3120, 2080, 3120 * 4),
+                data: BufferSource::Cpu { buffer: &mut uv_in },
+                ..Default::default()
+            },
+            output: BufferDescription {
+                size: (1920, 1080, 1920 * 4),
+                data: BufferSource::Cpu { buffer: &mut uv_out },
+                ..Default::default()
+            },
+        };
+        assert!(OclWrapper::has_active_context(0, &uv_buffers));
+        OclWrapper::set_device(0, &uv_buffers).unwrap();
+        let uv_ptr = CONTEXT
+            .read()
+            .get(SurfaceInteropKey::Cpu)
+            .unwrap()
+            .context
+            .as_ptr() as usize;
+        assert_eq!(first_ptr, uv_ptr);
+
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut in_buf = vec![0u8; 64];
+                    let mut out_buf = vec![0u8; 64];
+                    let buffers = Buffers {
+                        input: BufferDescription {
+                            size: (6240, 4160, 6240 * 2),
+                            data: BufferSource::Cpu {
+                                buffer: &mut in_buf,
+                            },
+                            ..Default::default()
+                        },
+                        output: BufferDescription {
+                            size: (3840, 2160, 3840 * 2),
+                            data: BufferSource::Cpu {
+                                buffer: &mut out_buf,
+                            },
+                            ..Default::default()
+                        },
+                    };
+                    OclWrapper::set_device(0, &buffers).unwrap();
+                    CONTEXT
+                        .read()
+                        .get(SurfaceInteropKey::Cpu)
+                        .unwrap()
+                        .context
+                        .as_ptr() as usize
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), first_ptr);
+        }
     }
 }

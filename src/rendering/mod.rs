@@ -481,6 +481,46 @@ pub fn get_possible_encoders(codec: &str, use_gpu: bool) -> Vec<(&'static str, b
     encoders
 }
 
+struct RenderThreadGpuCacheGuard<F: FnOnce() = fn()> {
+    on_drop: Option<F>,
+}
+
+impl RenderThreadGpuCacheGuard<fn()> {
+    fn new() -> Self {
+        Self {
+            on_drop: Some(clear_render_thread_gpu_caches),
+        }
+    }
+}
+
+impl<F: FnOnce()> RenderThreadGpuCacheGuard<F> {
+    #[cfg(test)]
+    fn with_cleanup(on_drop: F) -> Self {
+        Self {
+            on_drop: Some(on_drop),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for RenderThreadGpuCacheGuard<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.on_drop.take() {
+            cleanup();
+        }
+    }
+}
+
+fn clear_render_thread_gpu_caches() {
+    let (opencl_cleared, wgpu_cleared) =
+        gyroflow_core::stabilization::clear_caller_thread_gpu_caches_counted();
+    if opencl_cleared > 0 || wgpu_cleared > 0 {
+        ::log::debug!(
+            target: "gpu",
+            "Cleared render-thread GPU cache entries (opencl={opencl_cleared}, wgpu={wgpu_cleared})"
+        );
+    }
+}
+
 pub fn render<F, F2>(
     stab: Arc<StabilizationManager>,
     progress: F,
@@ -497,6 +537,10 @@ where
     F2: Fn(String) + Send + Sync + Clone,
 {
     encoder_error::clear();
+    // Offline exports run on persistent global rayon worker threads with
+    // `plane.share_wgpu_instances = true`. Clear this thread's OpenCL/wgpu TLS caches
+    // after `proc` drops so GPU buffers are not retained across idle workers.
+    let gpu_cache_guard = RenderThreadGpuCacheGuard::new();
     let mut timing_attempt = export_timing::Attempt::new(cancel_flag.clone());
     log::debug!(
         "ffmpeg_hw::supported_gpu_backends: {:?}",
@@ -568,11 +612,11 @@ where
         decoder_options.set("ndk_codec", "1");
     }
     let gpu_decoding = stab.gpu_decoding.load(std::sync::atomic::Ordering::SeqCst);
-    let mut proc = FfmpegProcessor::from_file(
+    let mut proc = FfmpegProcessor::from_file_for_render(
         &input_file.url,
         gpu_decoding && gpu_decoder_index >= 0,
         gpu_decoder_index as usize,
-        Some(decoder_options),
+        decoder_options,
     )?;
     proc.video.timing = Some(timing_attempt.timing.clone());
     proc.video.converter.timing = proc.video.timing.clone();
@@ -1200,6 +1244,7 @@ where
     )?;
 
     drop(proc);
+    drop(gpu_cache_guard);
 
     let rendered_url = gyroflow_core::filesystem::get_file_url(&render_folder, &render_filename, false);
     if render_options.preserve_other_tracks {
@@ -1952,5 +1997,82 @@ mod dng_tone_curve_tests {
         assert_eq!(effective_parallel_renders_for_amd_amf(3, true, true, true, false), 3);
         assert_eq!(effective_parallel_renders_for_amd_amf(3, false, true, true, true), 3);
         assert_eq!(effective_parallel_renders_for_amd_amf(3, true, false, true, true), 3);
+    }
+}
+
+#[cfg(test)]
+mod render_gpu_cache_tests {
+    use super::*;
+
+    struct DropRecorder<'a> {
+        events: &'a RefCell<Vec<&'static str>>,
+        label: &'static str,
+    }
+
+    impl Drop for DropRecorder<'_> {
+        fn drop(&mut self) {
+            self.events.borrow_mut().push(self.label);
+        }
+    }
+
+    #[test]
+    fn render_thread_gpu_cache_guard_runs_on_normal_and_error_exit_after_proc_drop() {
+        // 1. Normal scope exit drops `proc` before running the guard cleanup.
+        let events = RefCell::new(Vec::new());
+        {
+            let _guard = RenderThreadGpuCacheGuard::with_cleanup(|| {
+                events.borrow_mut().push("cache_clear");
+            });
+            let _proc = DropRecorder {
+                events: &events,
+                label: "proc_drop",
+            };
+        }
+        assert_eq!(*events.borrow(), vec!["proc_drop", "cache_clear"]);
+
+        // 2. Early `Err` return unwinds `proc` before running the guard cleanup.
+        let events = RefCell::new(Vec::new());
+        let early_err = || -> Result<(), ()> {
+            let _guard = RenderThreadGpuCacheGuard::with_cleanup(|| {
+                events.borrow_mut().push("cache_clear");
+            });
+            let _proc = DropRecorder {
+                events: &events,
+                label: "proc_drop",
+            };
+            Err(())
+        };
+        assert!(early_err().is_err());
+        assert_eq!(*events.borrow(), vec!["proc_drop", "cache_clear"]);
+
+        // 3. Explicit drops preserve ordering and never run cleanup twice.
+        let events = RefCell::new(Vec::new());
+        {
+            let guard = RenderThreadGpuCacheGuard::with_cleanup(|| {
+                events.borrow_mut().push("cache_clear");
+            });
+            let proc = DropRecorder {
+                events: &events,
+                label: "proc_drop",
+            };
+            drop(proc);
+            drop(guard);
+        }
+        assert_eq!(*events.borrow(), vec!["proc_drop", "cache_clear"]);
+
+        // 4. Panic unwinding drops `proc` before running the guard cleanup.
+        let events = RefCell::new(Vec::new());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RenderThreadGpuCacheGuard::with_cleanup(|| {
+                events.borrow_mut().push("cache_clear");
+            });
+            let _proc = DropRecorder {
+                events: &events,
+                label: "proc_drop",
+            };
+            panic!("simulated render panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*events.borrow(), vec!["proc_drop", "cache_clear"]);
     }
 }
