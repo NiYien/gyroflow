@@ -20,7 +20,7 @@ pub mod optical_residual;
 pub use optical_stab::{ OpticalStabReconstruction, ResponseTap, StabReconConfig };
 pub use optical_correction::{ OpticalCorrection, OpticalCorrectionSettings };
 pub use optical_residual::OpticalResidualRotation;
-pub use optical_translation::{ OpticalTranslation, OpticalTranslationSettings, TranslationSample, TranslationConfig };
+pub use optical_translation::{ OpticalTranslation, OpticalTranslationSettings, TranslationSample, TranslationConfig, TranslationRowMode };
 pub use file_metadata::*;
 pub use imu_transforms::*;
 pub use sony::{MESH_REFINE_SKIP_PX, MESH_REFINE_THRESHOLD_PX,interpolate_mesh};

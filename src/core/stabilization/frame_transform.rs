@@ -2,7 +2,8 @@
 // Copyright © 2021-2022 Adrian <adrian.eddy at gmail>
 
 use super::{ComputeParams, KernelParams};
-use crate::gyro_source::{FileMetadata, GyroSource, Quat64, TranslationConfig};
+use crate::gyro_source::optical_translation::{OpticalTranslation, PhysicalFrameAnchor};
+use crate::gyro_source::{FileMetadata, GyroSource, Quat64, TranslationConfig, TranslationRowMode};
 use crate::keyframes::KeyframeType;
 use crate::util::{MapClosest, map_coord};
 use nalgebra::{Matrix3, Vector3};
@@ -19,6 +20,7 @@ fn optical_stab_shift(gyro: &GyroSource, params: &ComputeParams, video_time_ms: 
 
 /// The translation one matrix row (or one point) gets, in the frame its matrix is in. `source` is the camera's
 /// orientation at `quat_time_ms`, `frame_time_ms` the frame's own time, `focal_px` the source focal length in pixels.
+#[cfg(test)]
 fn optical_translation_for(
     gyro: &GyroSource, params: &ComputeParams, source: &Quat64, quat_time_ms: f64, frame_time_ms: f64,
     focal_px: f64, inverted: bool, config: &TranslationConfig,
@@ -30,9 +32,67 @@ fn optical_translation_for(
     if !translation.is_active() {
         return None;
     }
-    let t = translation.camera_shift_at(source, if config.per_row { quat_time_ms } else { frame_time_ms },
-        params.width.min(params.height) as f64, focal_px, inverted, config);
+    let short_side = params.width.min(params.height) as f64;
+    let mut t = match config.row_mode {
+        TranslationRowMode::WholeFrame | TranslationRowMode::Physical => {
+            translation.camera_shift_at(source, frame_time_ms, short_side, focal_px, inverted, config)
+        }
+        TranslationRowMode::LegacyPerRow => {
+            translation.camera_shift_at(source, quat_time_ms, short_side, focal_px, inverted, config)
+        }
+    };
+    if config.row_mode == TranslationRowMode::Physical {
+        let delta = translation.physical_camera_delta_at(
+            quat_time_ms, frame_time_ms, short_side, focal_px, inverted, config,
+        );
+        t.x += delta.x;
+        t.y += delta.y;
+    }
     if t.norm() == 0.0 { None } else { Some(t) }
+}
+
+struct TranslationEvaluator<'a> {
+    active_translation: Option<&'a OpticalTranslation>,
+    new_k: &'a Matrix3<f64>,
+    r_frame: Matrix3<f64>,
+    frame_shift: Vector3<f64>,
+    physical_anchor: Option<PhysicalFrameAnchor<'a>>,
+    frame_translation: Option<Matrix3<f64>>,
+    short_side: f64,
+    focal_px: f64,
+    along_axis: bool,
+    inverted: bool,
+    inverse: bool,
+    config: TranslationConfig,
+}
+
+impl<'a> TranslationEvaluator<'a> {
+    fn matrix_for(&self, source: &Quat64, r: &Matrix3<f64>, quat_time_ms: f64) -> Option<Matrix3<f64>> {
+        match self.config.row_mode {
+            TranslationRowMode::WholeFrame => self.frame_translation,
+            TranslationRowMode::Physical => {
+                if let Some(anchor) = self.physical_anchor {
+                    let delta = anchor.delta_at(quat_time_ms);
+                    let t = Vector3::new(
+                        self.frame_shift.x + delta.x,
+                        self.frame_shift.y + delta.y,
+                        self.frame_shift.z,
+                    );
+                    (t.norm() > 0.0)
+                        .then(|| FrameTransform::translation_matrix(self.new_k, &self.r_frame, t, self.along_axis, self.inverse))
+                        .flatten()
+                } else {
+                    self.frame_translation
+                }
+            }
+            TranslationRowMode::LegacyPerRow => self.active_translation.and_then(|ot| {
+                let t = ot.camera_shift_at(source, quat_time_ms, self.short_side, self.focal_px, self.inverted, &self.config);
+                (t.norm() > 0.0)
+                    .then(|| FrameTransform::translation_matrix(self.new_k, r, t, self.along_axis, self.inverse))
+                    .flatten()
+            }),
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -82,28 +142,55 @@ impl FrameTransform {
         }
     }
 
-    /// Evaluates the whole-frame translation matrix once at `timestamp_ms` when `per_row` is off.
-    fn frame_translation_matrix(
-        gyro: &GyroSource,
+    /// Precomputes frame-level translation state and resolves each row or point's output-plane translation matrix.
+    fn translation_evaluator<'a>(
+        gyro: &'a GyroSource,
         params: &ComputeParams,
-        new_k: &Matrix3<f64>,
+        new_k: &'a Matrix3<f64>,
         smoothed_quat1: &Quat64,
         image_rotation: &Matrix3<f64>,
         timestamp_ms: f64,
         focal_px: f64,
         inverted: bool,
-        config: &TranslationConfig,
-        along_axis: bool,
         inverse: bool,
-    ) -> Option<Matrix3<f64>> {
-        if config.per_row {
-            return None;
-        }
+        config: TranslationConfig,
+    ) -> TranslationEvaluator<'a> {
+        let active_translation = (!params.suppress_rotation && params.apply_optical_translation)
+            .then(|| gyro.optical_translation.as_ref().filter(|t| t.is_active()))
+            .flatten();
+        let short_side = params.width.min(params.height) as f64;
+        let along_axis = active_translation.is_some_and(|t| t.settings.along_axis);
         let r_frame = Self::image_rotation_matrix(smoothed_quat1, image_rotation, inverted);
-        optical_translation_for(
-            gyro, params, &Quat64::identity(), timestamp_ms, timestamp_ms, focal_px, inverted, config,
-        )
-        .and_then(|t| Self::translation_matrix(new_k, &r_frame, t, along_axis, inverse))
+        let frame_shift = active_translation
+            .filter(|_| matches!(config.row_mode, TranslationRowMode::WholeFrame | TranslationRowMode::Physical))
+            .map(|ot| ot.camera_shift_at(&Quat64::identity(), timestamp_ms, short_side, focal_px, inverted, &config))
+            .unwrap_or_else(Vector3::zeros);
+        let physical_anchor = active_translation
+            .filter(|_| config.row_mode == TranslationRowMode::Physical)
+            .and_then(|ot| ot.physical_frame_anchor(timestamp_ms, short_side, focal_px, inverted, &config));
+        let frame_translation = if active_translation.is_some()
+            && (config.row_mode == TranslationRowMode::WholeFrame
+                || (config.row_mode == TranslationRowMode::Physical && physical_anchor.is_none()))
+            && frame_shift.norm() > 0.0
+        {
+            Self::translation_matrix(new_k, &r_frame, frame_shift, along_axis, inverse)
+        } else {
+            None
+        };
+        TranslationEvaluator {
+            active_translation,
+            new_k,
+            r_frame,
+            frame_shift,
+            physical_anchor,
+            frame_translation,
+            short_side,
+            focal_px,
+            along_axis,
+            inverted,
+            inverse,
+            config,
+        }
     }
 
     /// `detected_source` is the camera type optionally followed by ` <model>`, so a
@@ -516,6 +603,15 @@ impl FrameTransform {
     }
 
     pub fn at_timestamp(params: &ComputeParams, timestamp_ms: f64, frame: usize) -> Self {
+        Self::at_timestamp_with_translation_config(params, timestamp_ms, frame, TranslationConfig::resolved())
+    }
+
+    fn at_timestamp_with_translation_config(
+        params: &ComputeParams,
+        timestamp_ms: f64,
+        frame: usize,
+        translation_config: TranslationConfig,
+    ) -> Self {
         // ----------- Keyframes -----------
         let video_rotation = params
             .keyframes
@@ -662,12 +758,9 @@ impl FrameTransform {
             )
         };
 
-        let translation_config = TranslationConfig::resolved();
-        let along_axis = gyro.optical_translation.as_ref().is_some_and(|t| t.settings.along_axis);
-        let frame_translation = Self::frame_translation_matrix(
+        let translation_eval = Self::translation_evaluator(
             &gyro, params, &new_k, &smoothed_quat1, &image_rotation,
-            timestamp_ms, scaled_k[(0, 0)], params.framebuffer_inverted,
-            &translation_config, along_axis, true,
+            timestamp_ms, scaled_k[(0, 0)], params.framebuffer_inverted, true, translation_config,
         );
 
         let matrices = (0..rows)
@@ -746,16 +839,7 @@ impl FrameTransform {
                     );
                 }
                 let mut i_r = i_r.unwrap_or_default();
-                let translation = if translation_config.per_row {
-                    optical_translation_for(
-                        &gyro, params, &source, quat_time, timestamp_ms, scaled_k[(0, 0)],
-                        params.framebuffer_inverted, &translation_config,
-                    )
-                    .and_then(|t| Self::translation_matrix(&new_k, &r, t, along_axis, true))
-                } else {
-                    frame_translation
-                };
-                if let Some(m) = translation {
+                if let Some(m) = translation_eval.matrix_for(&source, &r, quat_time) {
                     i_r *= m;
                 }
                 if let Some(b) = breathing {
@@ -854,6 +938,33 @@ impl FrameTransform {
         f64,
         f64,
     ) {
+        Self::at_timestamp_for_points_with_translation_config(
+            params,
+            points,
+            timestamp_ms,
+            frame,
+            use_fovs,
+            TranslationConfig::resolved(),
+        )
+    }
+
+    fn at_timestamp_for_points_with_translation_config(
+        params: &ComputeParams,
+        points: &[(f32, f32)],
+        timestamp_ms: f64,
+        frame: Option<usize>,
+        use_fovs: bool,
+        translation_config: TranslationConfig,
+    ) -> (
+        Matrix3<f64>,
+        [f64; 24],
+        Matrix3<f64>,
+        Vec<Matrix3<f64>>,
+        Option<Vec<(f32, f32, f32, f32, f32)>>,
+        Option<Vec<f64>>,
+        f64,
+        f64,
+    ) {
         // camera_matrix, dist_coeffs, p, rotations_per_point, shifts, mesh, fov, radial_distortion_limit
         // ----------- Keyframes -----------
         let video_rotation = params
@@ -927,12 +1038,9 @@ impl FrameTransform {
             None
         };
 
-        let translation_config = TranslationConfig::resolved();
-        let along_axis = gyro.optical_translation.as_ref().is_some_and(|t| t.settings.along_axis);
-        let frame_translation = Self::frame_translation_matrix(
+        let translation_eval = Self::translation_evaluator(
             &gyro, params, &new_k, &smoothed_quat1, &image_rotation,
-            timestamp_ms, scaled_k[(0, 0)], false,
-            &translation_config, along_axis, false,
+            timestamp_ms, scaled_k[(0, 0)], false, false, translation_config,
         );
 
         let rotations: Vec<Matrix3<f64>> = points_iter
@@ -959,16 +1067,7 @@ impl FrameTransform {
                 }
 
                 let mut p = new_k * r;
-                let translation = if translation_config.per_row {
-                    optical_translation_for(
-                        &gyro, params, &source, quat_time, timestamp_ms, scaled_k[(0, 0)],
-                        false, &translation_config,
-                    )
-                    .and_then(|t| Self::translation_matrix(&new_k, &r, t, along_axis, false))
-                } else {
-                    frame_translation
-                };
-                if let Some(m) = translation {
+                if let Some(m) = translation_eval.matrix_for(&source, &r, quat_time) {
                     p = m * p;
                 }
                 if let Some(b) = breathing {
@@ -1210,7 +1309,7 @@ mod tests {
         (1600.0, 1079.0),
     ];
 
-    use crate::gyro_source::{OpticalTranslation, Quat64, TranslationConfig};
+    use crate::gyro_source::{OpticalTranslation, OpticalTranslationSettings, Quat64, TranslationConfig, TranslationRowMode, TranslationSample};
 
     /// Convert a physical camera movement to the image-plane curve expected by the renderer.
     fn translated(readout_time: f64, orientation: Quat64, shift: [f64; 3], along_axis: bool) -> ComputeParams {
@@ -1635,12 +1734,205 @@ mod tests {
         let mut gyro = q.gyro.read().clone();
         gyro.optical_translation = Some(OpticalTranslation::with_curve(vec![(0, [0.0, 0.0, 0.0]), (1_000_000, [0.03, 0.0, 0.0])]));
         let source = Quat64::identity();
-        let per_frame = TranslationConfig::DEFAULT;
-        assert!(!per_frame.per_row);
-        let per_row = TranslationConfig { per_row: true, ..TranslationConfig::DEFAULT };
+        assert_eq!(TranslationConfig::DEFAULT.row_mode, TranslationRowMode::Physical);
+        let per_frame = TranslationConfig { row_mode: TranslationRowMode::WholeFrame, ..TranslationConfig::DEFAULT };
+        let per_row = TranslationConfig { row_mode: TranslationRowMode::LegacyPerRow, ..TranslationConfig::DEFAULT };
         let at = |time: f64, config: &TranslationConfig| optical_translation_for(&gyro, &q, &source, time, 500.0, 1400.0, false, config).unwrap().x;
         assert!((at(494.0, &per_row) - at(506.0, &per_row)).abs() > 1e-4);
         assert_eq!(at(494.0, &per_frame), at(506.0, &per_frame));
+        // Curve-only synthetic fixture without raw samples has no physical spline -> matches WholeFrame.
+        assert_eq!(at(494.0, &TranslationConfig::DEFAULT), at(506.0, &TranslationConfig::DEFAULT));
+    }
+
+    #[test]
+    fn physical_row_mode_decouples_retained_rotation_and_round_trips() {
+        use std::collections::BTreeMap;
+        use crate::stabilization_params::ReadoutDirection;
+
+        assert_eq!(TranslationConfig::DEFAULT.row_mode, TranslationRowMode::Physical);
+        let whole_cfg = TranslationConfig { row_mode: TranslationRowMode::WholeFrame, ..TranslationConfig::DEFAULT };
+        let physical_cfg = TranslationConfig { row_mode: TranslationRowMode::Physical, ..TranslationConfig::DEFAULT };
+        let legacy_cfg = TranslationConfig { row_mode: TranslationRowMode::LegacyPerRow, ..TranslationConfig::DEFAULT };
+
+        let to_out_cfg = |q: &ComputeParams, pts: &[(f32, f32)], ts_ms: f64, cfg: TranslationConfig| -> Vec<(f32, f32)> {
+            let (k, coeffs, _, rotations, is, mesh, fov, r_limit) =
+                FrameTransform::at_timestamp_for_points_with_translation_config(q, pts, ts_ms, Some(0), true, cfg);
+            undistort_points(pts, k, &coeffs, rotations[0], None, Some(rotations), q, 1.0, fov, ts_ms, is, mesh, r_limit)
+        };
+        let to_src_cfg = |q: &ComputeParams, pt: (f32, f32), row: usize, ts_ms: f64, cfg: TranslationConfig| -> Option<(f32, f32)> {
+            let t = FrameTransform::at_timestamp_with_translation_config(q, ts_ms, 0, cfg);
+            let mut kp = t.kernel_params;
+            (kp.width, kp.height, kp.output_width, kp.output_height) = (W as i32, H as i32, W as i32, H as i32);
+            Stabilization::rotate_and_distort(pt, row.min(t.matrices.len() - 1), &kp, &t.matrices, &q.distortion_model, None, kp.r_limit * kp.r_limit, &[])
+        };
+
+        let build_translation = |with_layer_motion: bool| -> OpticalTranslation {
+            let tau = std::f64::consts::TAU;
+            let pos = |t: f64| [
+                0.015 * (tau * 2.4 * t).sin(),
+                -0.012 * (tau * 1.9 * t).cos(),
+                0.008 * (tau * 1.7 * t).sin(),
+            ];
+            let samples: Vec<TranslationSample> = (0..180).map(|i| {
+                let t = i as f64 / 30.0;
+                let (now, prev) = (pos(t), pos(t - 1.0 / 30.0));
+                let lm = if with_layer_motion && i > 0 { [(now[0] - prev[0]) as f32, (now[1] - prev[1]) as f32] } else { [0.0, 0.0] };
+                let sr = if with_layer_motion && i > 0 { (now[2] - prev[2]) as f32 } else { 0.0 };
+                TranslationSample {
+                    timestamp_us: (t * 1e6).round() as i64,
+                    camera_to_world: [1.0, 0.0, 0.0, 0.0],
+                    focal_length_over_short_side: 1400.0 / H as f32,
+                    confidence: 1.0,
+                    track_age_s: 100.0,
+                    segment: 0,
+                    layer_motion: lm,
+                    layer_scale_rate: sr,
+                    observed_scale_rate: with_layer_motion.then_some(sr),
+                    far_beta: 1.0,
+                    auto_beta: 1.0,
+                    weight: 1.0,
+                    ..Default::default()
+                }
+            }).collect();
+            let path: BTreeMap<i64, Quat64> = samples.iter().map(|s| {
+                let t = s.timestamp_us as f64 / 1e6;
+                (s.timestamp_us, Quat64::from_euler_angles(
+                    0.012 * (tau * 1.6 * t).sin(),
+                    -0.010 * (tau * 1.3 * t).cos(),
+                    0.0,
+                ))
+            }).collect();
+            let mut ot = OpticalTranslation::new(
+                samples,
+                OpticalTranslationSettings { along_axis: true, ..Default::default() },
+            );
+            ot.applies = true;
+            assert!(ot.rebuild_with_output_path(0.0, &path, 17, &|| false));
+            ot
+        };
+
+        // Case 1: Pure retained_rotation (layer_motion == 0) must induce zero shear in Physical mode, unlike LegacyPerRow.
+        let ts_ms = 3000.0;
+        let mut p_rot = params(vec![1.0], 25.0);
+        p_rot.suppress_rotation = false;
+        p_rot.apply_optical_translation = true;
+        {
+            let mut gyro = p_rot.gyro.write();
+            gyro.duration_ms = 6000.0;
+            gyro.quaternions.insert(0, Quat64::identity());
+            gyro.quaternions.insert(6_000_000, Quat64::identity());
+            gyro.smoothed_quaternions.insert(0, Quat64::identity());
+            gyro.smoothed_quaternions.insert(6_000_000, Quat64::identity());
+            gyro.optical_translation = Some(build_translation(false));
+        }
+        let base_rot = untranslated(&p_rot);
+        let probe = [(W as f32 / 2.0, 20.0), (W as f32 / 2.0, H as f32 / 2.0), (W as f32 / 2.0, H as f32 - 20.0)];
+        let base_out = to_out_cfg(&base_rot, &probe, ts_ms, whole_cfg);
+        let whole_out = to_out_cfg(&p_rot, &probe, ts_ms, whole_cfg);
+        let phys_out = to_out_cfg(&p_rot, &probe, ts_ms, physical_cfg);
+        let legacy_out = to_out_cfg(&p_rot, &probe, ts_ms, legacy_cfg);
+        let disp = |out: &[(f32, f32)], idx: usize| ((out[idx].0 - base_out[idx].0) as f64, (out[idx].1 - base_out[idx].1) as f64);
+        assert!(disp(&whole_out, 1).0.hypot(disp(&whole_out, 1).1) > 1.0, "retained rotation must shift the frame");
+        let phys_mats = FrameTransform::at_timestamp_for_points_with_translation_config(&p_rot, &probe, ts_ms, Some(0), true, physical_cfg).3;
+        let whole_mats = FrameTransform::at_timestamp_for_points_with_translation_config(&p_rot, &probe, ts_ms, Some(0), true, whole_cfg).3;
+        for (mp, mw) in phys_mats.iter().zip(&whole_mats) {
+            assert!((mp - mw).norm() < 1e-12);
+        }
+        let phys_shear = (disp(&phys_out, 2).0 - disp(&phys_out, 0).0).hypot(disp(&phys_out, 2).1 - disp(&phys_out, 0).1);
+        let legacy_shear = (disp(&legacy_out, 2).0 - disp(&legacy_out, 0).0).hypot(disp(&legacy_out, 2).1 - disp(&legacy_out, 0).1);
+        assert!(phys_shear < 5e-4, "Physical mode must have zero retained-rotation shear, got {phys_shear}");
+        assert!(legacy_shear > 0.5, "LegacyPerRow should exhibit retained-rotation shear, got {legacy_shear}");
+        for i in 0..probe.len() {
+            assert!((phys_out[i].0 - whole_out[i].0).abs() < 1e-4 && (phys_out[i].1 - whole_out[i].1).abs() < 1e-4);
+        }
+
+        // Case 2: Real layer_motion + along_axis + video_rotation + lens_breathing + vertical/horizontal readout.
+        for horizontal in [false, true] {
+            let mut p = params(vec![0.84], 24.0);
+            p.suppress_rotation = false;
+            p.apply_optical_translation = true;
+            p.video_rotation = 90.0;
+            p.frame_readout_direction = if horizontal { ReadoutDirection::LeftToRight } else { ReadoutDirection::TopToBottom };
+            {
+                let mut gyro = p.gyro.write();
+                gyro.duration_ms = 6000.0;
+                let corr = Quat64::from_euler_angles(0.12, -0.15, 0.0);
+                gyro.quaternions.insert(0, Quat64::identity());
+                gyro.quaternions.insert(6_000_000, Quat64::identity());
+                gyro.smoothed_quaternions.insert(0, corr);
+                gyro.smoothed_quaternions.insert(6_000_000, corr);
+                gyro.optical_translation = Some(build_translation(true));
+            }
+            // Center point matches WholeFrame bit-for-bit.
+            let centre = [(W as f32 / 2.0, H as f32 / 2.0)];
+            let m_whole = FrameTransform::at_timestamp_for_points_with_translation_config(&p, &centre, ts_ms, Some(0), true, whole_cfg).3[0];
+            let m_phys = FrameTransform::at_timestamp_for_points_with_translation_config(&p, &centre, ts_ms, Some(0), true, physical_cfg).3[0];
+            assert!((m_whole - m_phys).norm() < 1e-12, "center row must match WholeFrame: horizontal={horizontal}");
+
+            // End-to-end forward/inverse round-trip on all POINTS.
+            let fwd = to_out_cfg(&p, &POINTS, ts_ms, physical_cfg);
+            let whole_fwd = to_out_cfg(&p, &POINTS, ts_ms, whole_cfg);
+            let max_delta = fwd.iter().zip(&whole_fwd).map(|(a, b)| ((a.0 - b.0) as f64).hypot((a.1 - b.1) as f64)).fold(0.0, f64::max);
+            assert!(max_delta > 0.5, "Physical mode must apply genuine intra-frame layer motion: horizontal={horizontal} max_delta={max_delta}");
+            for (&pt, &out) in POINTS.iter().zip(&fwd) {
+                let row = if horizontal { pt.0 as usize } else { pt.1 as usize };
+                let back = to_src_cfg(&p, out, row, ts_ms, physical_cfg).expect("round-trip must stay inside source");
+                assert!((back.0 - pt.0).abs() < 0.05 && (back.1 - pt.1).abs() < 0.05,
+                    "horizontal={horizontal} {pt:?} -> {out:?} -> {back:?}");
+            }
+
+            // Axial scaling stays constant across all readout rows (columns 0 and 1 of the inverse homography
+            // depend only on axial scale and camera rotation, while column 2 carries lateral translation).
+            let tf_whole = FrameTransform::at_timestamp_with_translation_config(&p, ts_ms, 0, whole_cfg);
+            let tf_phys = FrameTransform::at_timestamp_with_translation_config(&p, ts_ms, 0, physical_cfg);
+            assert_eq!(tf_whole.matrices.len(), tf_phys.matrices.len());
+            for row in [0, tf_phys.matrices.len() / 2, tf_phys.matrices.len() - 1] {
+                for idx in [0, 1, 3, 4, 6, 7] {
+                    assert!((tf_whole.matrices[row][idx] - tf_phys.matrices[row][idx]).abs() < 1e-6,
+                        "horizontal={horizontal} row={row} idx={idx}: {} vs {}", tf_whole.matrices[row][idx], tf_phys.matrices[row][idx]);
+                }
+            }
+            let z_at = |t_row: f64, cfg: &TranslationConfig| {
+                let g = p.gyro.read();
+                optical_translation_for(&g, &p, &Quat64::identity(), t_row, ts_ms, 1400.0, false, cfg).unwrap().z
+            };
+            assert_eq!(z_at(ts_ms - 12.0, &physical_cfg), z_at(ts_ms, &whole_cfg));
+            assert_eq!(z_at(ts_ms + 12.0, &physical_cfg), z_at(ts_ms, &whole_cfg));
+        }
+
+        // Case 3: framebuffer_inverted flips only vertical shift while preserving physical sensor-time mapping.
+        let make_inv = |inverted: bool| {
+            let mut p = params(vec![1.0], 24.0);
+            p.suppress_rotation = false;
+            p.apply_optical_translation = true;
+            p.framebuffer_inverted = inverted;
+            {
+                let mut gyro = p.gyro.write();
+                gyro.duration_ms = 6000.0;
+                gyro.quaternions.insert(0, Quat64::identity());
+                gyro.quaternions.insert(6_000_000, Quat64::identity());
+                gyro.smoothed_quaternions.insert(0, Quat64::identity());
+                gyro.smoothed_quaternions.insert(6_000_000, Quat64::identity());
+                gyro.optical_translation = Some(build_translation(true));
+            }
+            p
+        };
+        let (up, inv) = (make_inv(false), make_inv(true));
+        let centre = (W as f32 / 2.0, H as f32 / 2.0);
+        let moved_row = |q: &ComputeParams, row: usize| {
+            let s0 = to_src_cfg(&untranslated(q), centre, row, ts_ms, physical_cfg).unwrap();
+            let s1 = to_src_cfg(q, centre, row, ts_ms, physical_cfg).unwrap();
+            (s1.0 - s0.0, s1.1 - s0.1)
+        };
+        let top_up = moved_row(&up, 0);
+        let bot_up = moved_row(&up, H - 1);
+        assert!(((top_up.0 - bot_up.0) as f64).hypot((top_up.1 - bot_up.1) as f64) > 0.5);
+        // Row 0 of inverted framebuffer has the same sensor time as row H-1 of upright framebuffer.
+        for (row_up, row_inv) in [(0, H - 1), (H / 2, H / 2), (H - 1, 0)] {
+            let (mu, mi) = (moved_row(&up, row_up), moved_row(&inv, row_inv));
+            assert!((mi.0 - mu.0).abs() < 0.05 && (mi.1 + mu.1).abs() < 0.05,
+                "row_up={row_up} row_inv={row_inv}: upright={mu:?} inverted={mi:?}");
+        }
     }
 
     #[test]

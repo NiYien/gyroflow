@@ -72,15 +72,36 @@ impl TranslationSample {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TranslationRowMode {
+    /// Apply the solved whole-frame shift rigidly to every row.
+    WholeFrame,
+    /// Keep the solved whole-frame shift at frame center and add only the C2 cubic-spline
+    /// intra-frame delta of cumulative physical reference-layer motion.
+    Physical,
+    /// Legacy mode: evaluate the full smoothed shift curve at each row's timestamp.
+    LegacyPerRow,
+}
+
+impl TranslationRowMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::WholeFrame => "whole_frame",
+            Self::Physical => "physical",
+            Self::LegacyPerRow => "legacy_per_row",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TranslationConfig {
     pub track_age_k: f64,
     pub max_shift: f64,
-    pub per_row: bool,
+    pub row_mode: TranslationRowMode,
 }
 
 impl TranslationConfig {
-    pub const DEFAULT: Self = Self { track_age_k: 2.0, max_shift: 0.08, per_row: false };
+    pub const DEFAULT: Self = Self { track_age_k: 2.0, max_shift: 0.08, row_mode: TranslationRowMode::Physical };
 
     // More room for lateral motion must not increase forward/backward zoom compensation.
     pub(crate) fn max_axial_shift(self) -> f64 { self.max_shift.min(0.04) }
@@ -91,9 +112,14 @@ impl TranslationConfig {
             let config = Self {
                 track_age_k: resolve_number("GYROFLOW_TRANSLATION_TRACK_AGE_K", Self::DEFAULT.track_age_k, |v| v >= 0.0),
                 max_shift: resolve_number("GYROFLOW_TRANSLATION_MAX_SHIFT", Self::DEFAULT.max_shift, |v| v > 0.0 && v <= 0.5),
-                per_row: resolve_per_row(),
+                row_mode: resolve_row_mode(),
             };
-            log::info!(target: "lifecycle", "translation_config resolved track_age_k={} max_shift={} max_axial_shift={} per_row={}", config.track_age_k, config.max_shift, config.max_axial_shift(), config.per_row);
+            log::info!(
+                target: "lifecycle",
+                "translation_config resolved track_age_k={} max_shift={} max_axial_shift={} per_row={} row_mode={}",
+                config.track_age_k, config.max_shift, config.max_axial_shift(),
+                config.row_mode == TranslationRowMode::LegacyPerRow, config.row_mode.as_str()
+            );
             config
         })
     }
@@ -114,17 +140,22 @@ fn resolve_number(name: &str, default: f64, valid: impl Fn(f64) -> bool) -> f64 
     }
 }
 
-fn resolve_per_row() -> bool {
+fn resolve_row_mode() -> TranslationRowMode {
     match std::env::var("GYROFLOW_TRANSLATION_PER_ROW") {
         Ok(raw) if !raw.is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
-            "0" | "false" | "off" | "no" => false,
-            "1" | "true" | "on" | "yes" => true,
+            "0" | "false" | "off" | "no" | "whole" | "frame" => TranslationRowMode::WholeFrame,
+            "physical" | "spline" | "phys" => TranslationRowMode::Physical,
+            "1" | "true" | "on" | "yes" | "legacy" => TranslationRowMode::LegacyPerRow,
             _ => {
-                log::warn!(target: "lifecycle", "GYROFLOW_TRANSLATION_PER_ROW={} invalid, falling back to {}", raw, TranslationConfig::DEFAULT.per_row);
-                TranslationConfig::DEFAULT.per_row
+                log::warn!(
+                    target: "lifecycle",
+                    "GYROFLOW_TRANSLATION_PER_ROW={} invalid, falling back to {}",
+                    raw, TranslationConfig::DEFAULT.row_mode.as_str()
+                );
+                TranslationConfig::DEFAULT.row_mode
             }
         },
-        _ => TranslationConfig::DEFAULT.per_row,
+        _ => TranslationConfig::DEFAULT.row_mode,
     }
 }
 
@@ -146,6 +177,8 @@ pub struct OpticalTranslation {
     #[serde(skip)]
     curve: Vec<TranslationCurvePoint>,
     #[serde(skip)]
+    physical_splines: Vec<PhysicalSplineSegment>,
+    #[serde(skip)]
     effective_smoothness_s: f64,
     #[serde(skip)]
     geometry_valid: bool,
@@ -161,6 +194,27 @@ struct TranslationCurvePoint {
     timestamp_us: i64,
     segment: u32,
     shift: nalgebra::Vector3<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct PhysicalSplineSegment {
+    first_ts_us: i64,
+    last_ts_us: i64,
+    /// Strictly increasing knot times in seconds relative to `first_ts_us`, length `n >= 2`.
+    times_s: Vec<f64>,
+    /// Cubic coefficients `[a, b, c, d]` per interval `[times_s[i], times_s[i + 1]]`:
+    /// `a + u * (b + u * (c + u * d))` for `u = t - times_s[i]`.
+    coeffs_x: Vec<[f64; 4]>,
+    coeffs_y: Vec<[f64; 4]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PhysicalFrameAnchor<'a> {
+    segment: &'a PhysicalSplineSegment,
+    frame_time_ms: f64,
+    frame_value: nalgebra::Vector2<f64>,
+    delta_limit: f64,
+    inverted: bool,
 }
 
 #[cfg(test)]
@@ -465,6 +519,125 @@ fn auto_sigma(times: &[f64], positions: &[nalgebra::Vector3<f64>], geometry: &[s
     chosen
 }
 
+fn soft_limit(x: f64, limit: f64) -> f64 {
+    let half = limit / 2.0;
+    if x <= half { x } else { half + half * ((x - half) / half).tanh() }
+}
+
+fn eval_cubic(c: &[f64; 4], u: f64) -> f64 {
+    c[0] + u * (c[1] + u * (c[2] + u * c[3]))
+}
+
+/// Fit a C2 not-a-knot cubic spline over strictly increasing `times` (linear for 2 points,
+/// quadratic for 3 points, tridiagonal Thomas solve for 4+ points).
+fn fit_not_a_knot_cubic_1d(times: &[f64], values: &[f64]) -> Option<Vec<[f64; 4]>> {
+    let n = times.len();
+    if n < 2 || n != values.len() { return None; }
+    if values.iter().any(|v| !v.is_finite()) { return None; }
+    let mut h = Vec::with_capacity(n - 1);
+    let mut d = Vec::with_capacity(n - 1);
+    for i in 0..n - 1 {
+        let hi = times[i + 1] - times[i];
+        if !(hi.is_finite() && hi > 0.0) { return None; }
+        let di = (values[i + 1] - values[i]) / hi;
+        if !di.is_finite() { return None; }
+        h.push(hi);
+        d.push(di);
+    }
+    if n == 2 {
+        return Some(vec![[values[0], d[0], 0.0, 0.0]]);
+    }
+    let s: Vec<f64> = if n == 3 {
+        let s1 = (h[1] * d[0] + h[0] * d[1]) / (h[0] + h[1]);
+        vec![2.0 * d[0] - s1, s1, 2.0 * d[1] - s1]
+    } else {
+        let mut lower = vec![0.0; n];
+        let mut diag = vec![0.0; n];
+        let mut upper = vec![0.0; n];
+        let mut rhs = vec![0.0; n];
+        diag[0] = h[1];
+        upper[0] = h[0] + h[1];
+        rhs[0] = (h[1] * (3.0 * h[0] + 2.0 * h[1]) * d[0] + h[0] * h[0] * d[1]) / (h[0] + h[1]);
+        for i in 1..n - 1 {
+            lower[i] = h[i];
+            diag[i] = 2.0 * (h[i - 1] + h[i]);
+            upper[i] = h[i - 1];
+            rhs[i] = 3.0 * (h[i] * d[i - 1] + h[i - 1] * d[i]);
+        }
+        let (a, b, da, db) = (h[n - 3], h[n - 2], d[n - 3], d[n - 2]);
+        lower[n - 1] = a + b;
+        diag[n - 1] = a;
+        rhs[n - 1] = (b * b * da + a * (2.0 * a + 3.0 * b) * db) / (a + b);
+        for i in 1..n {
+            if !diag[i - 1].is_finite() || diag[i - 1].abs() <= 1e-18 { return None; }
+            let factor = lower[i] / diag[i - 1];
+            diag[i] -= factor * upper[i - 1];
+            rhs[i] -= factor * rhs[i - 1];
+        }
+        if !diag[n - 1].is_finite() || diag[n - 1].abs() <= 1e-18 { return None; }
+        let mut slopes = vec![0.0; n];
+        slopes[n - 1] = rhs[n - 1] / diag[n - 1];
+        for i in (0..n - 1).rev() {
+            slopes[i] = (rhs[i] - upper[i] * slopes[i + 1]) / diag[i];
+        }
+        slopes
+    };
+    if s.iter().any(|v| !v.is_finite()) { return None; }
+    let mut coeffs = Vec::with_capacity(n - 1);
+    for i in 0..n - 1 {
+        let hi = h[i];
+        let c = (3.0 * d[i] - 2.0 * s[i] - s[i + 1]) / hi;
+        let k = (s[i] + s[i + 1] - 2.0 * d[i]) / (hi * hi);
+        if !(c.is_finite() && k.is_finite()) { return None; }
+        coeffs.push([values[i], s[i], c, k]);
+    }
+    Some(coeffs)
+}
+
+impl PhysicalSplineSegment {
+    fn eval(&self, ts_us: f64) -> nalgebra::Vector2<f64> {
+        const MAX_END_EXTRAP_S: f64 = 0.05;
+        let t = (ts_us - self.first_ts_us as f64) / 1e6;
+        let last_t = *self.times_s.last().expect("segment has at least 2 knots");
+        if t < 0.0 {
+            let u = t.max(-MAX_END_EXTRAP_S);
+            return nalgebra::Vector2::new(
+                self.coeffs_x[0][0] + self.coeffs_x[0][1] * u,
+                self.coeffs_y[0][0] + self.coeffs_y[0][1] * u,
+            );
+        }
+        if t > last_t {
+            let last = self.coeffs_x.len() - 1;
+            let h = last_t - self.times_s[last];
+            let u = (t - last_t).min(MAX_END_EXTRAP_S);
+            let extrap = |c: &[f64; 4]| {
+                let end_val = eval_cubic(c, h);
+                let slope = c[1] + h * (2.0 * c[2] + 3.0 * h * c[3]);
+                end_val + slope * u
+            };
+            return nalgebra::Vector2::new(extrap(&self.coeffs_x[last]), extrap(&self.coeffs_y[last]));
+        }
+        let idx = self.times_s.partition_point(|&tk| tk <= t).saturating_sub(1).min(self.coeffs_x.len() - 1);
+        let u = t - self.times_s[idx];
+        nalgebra::Vector2::new(eval_cubic(&self.coeffs_x[idx], u), eval_cubic(&self.coeffs_y[idx], u))
+    }
+}
+
+impl<'a> PhysicalFrameAnchor<'a> {
+    pub(crate) fn delta_at(&self, row_time_ms: f64) -> nalgebra::Vector2<f64> {
+        if !row_time_ms.is_finite() || row_time_ms == self.frame_time_ms {
+            return nalgebra::Vector2::zeros();
+        }
+        let raw = self.segment.eval(row_time_ms * 1000.0) - self.frame_value;
+        let mut delta = nalgebra::Vector2::new(raw.x, if self.inverted { -raw.y } else { raw.y });
+        let n = delta.norm();
+        if n > 0.0 && self.delta_limit > 0.0 {
+            delta *= soft_limit(n, self.delta_limit) / n;
+        }
+        if delta.x.is_finite() && delta.y.is_finite() { delta } else { nalgebra::Vector2::zeros() }
+    }
+}
+
 impl OpticalTranslation {
     /// Builds the curve without deciding whether its analysis context is current.
     pub fn new(samples: Vec<TranslationSample>, settings: OpticalTranslationSettings) -> Self {
@@ -513,6 +686,7 @@ impl OpticalTranslation {
         let began = std::time::Instant::now();
         if cancelled() { return false; }
         let mut curve = Vec::new();
+        let mut physical_splines = Vec::new();
         let mut samples = self.samples.clone();
         samples.sort_by_key(|sample| sample.timestamp_us);
         samples.dedup_by_key(|sample| sample.timestamp_us);
@@ -520,6 +694,7 @@ impl OpticalTranslation {
         if cancelled() { return false; }
         let Some(geometry) = geometry.filter(|_| self.geometry_version_matches()) else {
             self.curve.clear();
+            self.physical_splines.clear();
             self.effective_smoothness_s = 0.0;
             self.geometry_valid = false;
             self.output_path_checksum = path_checksum;
@@ -559,6 +734,29 @@ impl OpticalTranslation {
             let depths = if auto && !far_fallback { filtered_auto_beta(segment) } else { filtered_far_beta(segment) };
             let motion = reference_layer_motion(segment, &depths, reference, self.fixed_depth_units());
             if cancelled() { return false; }
+            let mut phys_x = Vec::with_capacity(segment.len());
+            let mut phys_y = Vec::with_capacity(segment.len());
+            let (mut acc_x, mut acc_y) = (0.0, 0.0);
+            for (i, m) in motion.iter().enumerate() {
+                if i > 0 {
+                    acc_x += m.x;
+                    acc_y += m.y;
+                }
+                phys_x.push(acc_x);
+                phys_y.push(acc_y);
+            }
+            if let (Some(coeffs_x), Some(coeffs_y)) = (
+                fit_not_a_knot_cubic_1d(&times, &phys_x),
+                fit_not_a_knot_cubic_1d(&times, &phys_y),
+            ) {
+                physical_splines.push(PhysicalSplineSegment {
+                    first_ts_us: segment[0].timestamp_us,
+                    last_ts_us: segment[segment.len() - 1].timestamp_us,
+                    times_s: times.clone(),
+                    coeffs_x,
+                    coeffs_y,
+                });
+            }
             // One position sequence for both the automatic smoothness and the high pass
             let mut position = nalgebra::Vector3::zeros();
             let positions: Vec<_> = segment.iter().enumerate().map(|(i, sample)| {
@@ -612,6 +810,7 @@ impl OpticalTranslation {
         }
         if cancelled() { return false; }
         self.curve = curve;
+        self.physical_splines = physical_splines;
         self.geometry_valid = !samples.is_empty();
         self.output_path_checksum = path_checksum;
         #[cfg(test)]
@@ -653,20 +852,61 @@ impl OpticalTranslation {
         let shift = self.shift_at(timestamp_ms);
         // The inverse sampling matrix removes positive expansion with a negative z shift.
         let mut t = nalgebra::Vector3::new(shift.x, if inverted { -shift.y } else { shift.y }, -shift.z);
-        let soft = |x: f64, limit: f64| {
-            let half = limit / 2.0;
-            if x <= half { x } else { half + half * ((x - half) / half).tanh() }
-        };
         let limit = config.max_shift * short_side / focal_px;
         let n = t.xy().norm();
         if n > 0.0 {
-            let scale = soft(n, limit) / n;
+            let scale = soft_limit(n, limit) / n;
             t.x *= scale;
             t.y *= scale;
         }
-        t.z = t.z.signum() * soft(t.z.abs(), config.max_axial_shift());
+        t.z = t.z.signum() * soft_limit(t.z.abs(), config.max_axial_shift());
         if !self.settings.along_axis { t.z = 0.0; }
         t
+    }
+
+    pub(crate) fn physical_frame_anchor(
+        &self,
+        frame_time_ms: f64,
+        short_side: f64,
+        focal_px: f64,
+        inverted: bool,
+        config: &TranslationConfig,
+    ) -> Option<PhysicalFrameAnchor<'_>> {
+        if !frame_time_ms.is_finite()
+            || !(short_side.is_finite() && short_side > 0.0)
+            || !(focal_px.is_finite() && focal_px > 0.0)
+            || self.physical_splines.is_empty()
+        {
+            return None;
+        }
+        const EDGE_EPS_US: f64 = 1.0;
+        let frame_ts_us = frame_time_ms * 1000.0;
+        let idx = self.physical_splines.partition_point(|s| (s.first_ts_us as f64) - EDGE_EPS_US <= frame_ts_us);
+        if idx == 0 { return None; }
+        let segment = &self.physical_splines[idx - 1];
+        if frame_ts_us > segment.last_ts_us as f64 + EDGE_EPS_US { return None; }
+        Some(PhysicalFrameAnchor {
+            segment,
+            frame_time_ms,
+            frame_value: segment.eval(frame_ts_us),
+            delta_limit: config.max_shift * 0.5 * short_side / focal_px,
+            inverted,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn physical_camera_delta_at(
+        &self,
+        row_time_ms: f64,
+        frame_time_ms: f64,
+        short_side: f64,
+        focal_px: f64,
+        inverted: bool,
+        config: &TranslationConfig,
+    ) -> nalgebra::Vector2<f64> {
+        self.physical_frame_anchor(frame_time_ms, short_side, focal_px, inverted, config)
+            .map(|anchor| anchor.delta_at(row_time_ms))
+            .unwrap_or_else(nalgebra::Vector2::zeros)
     }
 
     #[cfg(test)]
@@ -714,7 +954,11 @@ impl OpticalTranslation {
         self.output_path_checksum.hash(hasher);
         config.max_shift.to_bits().hash(hasher);
         config.max_axial_shift().to_bits().hash(hasher);
-        config.per_row.hash(hasher);
+        match config.row_mode {
+            TranslationRowMode::WholeFrame => false.hash(hasher),
+            TranslationRowMode::LegacyPerRow => true.hash(hasher),
+            TranslationRowMode::Physical => 2u8.hash(hasher),
+        }
         self.samples.len().hash(hasher);
         for sample in &self.samples {
             sample.timestamp_us.hash(hasher);
@@ -861,18 +1105,23 @@ mod tests {
     #[test]
     fn settings_default_to_the_spec_values() {
         assert_eq!(OpticalTranslationSettings::default(), OpticalTranslationSettings { reference: 1.0, smoothness_s: 1.0, along_axis: true, auto: false });
-        assert_eq!(TranslationConfig::DEFAULT, TranslationConfig { track_age_k: 2.0, max_shift: 0.08, per_row: false });
+        assert_eq!(TranslationConfig::DEFAULT, TranslationConfig { track_age_k: 2.0, max_shift: 0.08, row_mode: TranslationRowMode::Physical });
     }
 
     #[test]
     fn checksum_follows_per_row_config() {
         let t = OpticalTranslation::new((0..90).map(sample).collect(), Default::default());
-        let hash_for = |per_row: bool| {
+        let hash_for = |row_mode: TranslationRowMode| {
             let mut h = DefaultHasher::new();
-            t.hash_into_with_config(&TranslationConfig { per_row, ..TranslationConfig::DEFAULT }, &mut h);
+            t.hash_into_with_config(&TranslationConfig { row_mode, ..TranslationConfig::DEFAULT }, &mut h);
             h.finish()
         };
-        assert_ne!(hash_for(false), hash_for(true));
+        let whole = hash_for(TranslationRowMode::WholeFrame);
+        let physical = hash_for(TranslationRowMode::Physical);
+        let legacy = hash_for(TranslationRowMode::LegacyPerRow);
+        assert_ne!(whole, legacy);
+        assert_ne!(whole, physical);
+        assert_ne!(physical, legacy);
     }
 
     #[test]
@@ -1680,6 +1929,174 @@ mod tests {
         let b=built(scaled,Default::default(),2.0);
         for time in [0.0,50.0,300.0,1200.0,5010.0,9200.0] {
             assert_eq!(a.shift_at(time),b.shift_at(time));
+        }
+    }
+
+    #[test]
+    fn physical_cubic_spline_reproduces_polynomials_and_is_c2() {
+        // Non-uniform n = 6 cubic polynomial reproduction
+        let times = [0.0, 0.03, 0.08, 0.11, 0.19, 0.25];
+        let poly = |t: f64| 0.2 - 0.5 * t + 0.3 * t * t - 0.07 * t * t * t;
+        let values: Vec<f64> = times.iter().map(|&t| poly(t)).collect();
+        let coeffs = fit_not_a_knot_cubic_1d(&times, &values).unwrap();
+        let seg = PhysicalSplineSegment {
+            first_ts_us: 1_000_000,
+            last_ts_us: 1_250_000,
+            times_s: times.to_vec(),
+            coeffs_x: coeffs.clone(),
+            coeffs_y: coeffs.clone(),
+        };
+        for step in 0..=50 {
+            let t = 0.25 * (step as f64 / 50.0);
+            let got = seg.eval(1_000_000.0 + t * 1e6);
+            assert!((got.x - poly(t)).abs() < 1e-12, "t={t} got={} want={}", got.x, poly(t));
+            assert!((got.y - poly(t)).abs() < 1e-12);
+        }
+        // Check C0, C1, and C2 continuity across interior knots on a sine wave
+        let sine_vals: Vec<f64> = times.iter().map(|&t| (std::f64::consts::TAU * 3.0 * t).sin()).collect();
+        let sc = fit_not_a_knot_cubic_1d(&times, &sine_vals).unwrap();
+        for i in 0..sc.len() - 1 {
+            let h = times[i + 1] - times[i];
+            let left_val = eval_cubic(&sc[i], h);
+            let right_val = sc[i + 1][0];
+            let left_d1 = sc[i][1] + h * (2.0 * sc[i][2] + 3.0 * h * sc[i][3]);
+            let right_d1 = sc[i + 1][1];
+            let left_d2 = 2.0 * sc[i][2] + 6.0 * h * sc[i][3];
+            let right_d2 = 2.0 * sc[i + 1][2];
+            assert!((left_val - right_val).abs() < 1e-12);
+            assert!((left_d1 - right_d1).abs() < 1e-12);
+            assert!((left_d2 - right_d2).abs() < 1e-11);
+        }
+        // n = 3 quadratic reproduction
+        let t3 = [0.0, 0.04, 0.13];
+        let quad = |t: f64| 0.1 + 0.4 * t - 0.25 * t * t;
+        let c3 = fit_not_a_knot_cubic_1d(&t3, &t3.map(quad)).unwrap();
+        let seg3 = PhysicalSplineSegment {
+            first_ts_us: 0,
+            last_ts_us: 130_000,
+            times_s: t3.to_vec(),
+            coeffs_x: c3.clone(),
+            coeffs_y: c3,
+        };
+        for step in 0..=26 {
+            let t = 0.13 * (step as f64 / 26.0);
+            assert!((seg3.eval(t * 1e6).x - quad(t)).abs() < 1e-12);
+        }
+        // n = 2 linear reproduction
+        let t2 = [0.0, 0.05];
+        let lin = |t: f64| -0.3 + 0.8 * t;
+        let c2 = fit_not_a_knot_cubic_1d(&t2, &t2.map(lin)).unwrap();
+        let seg2 = PhysicalSplineSegment {
+            first_ts_us: 0,
+            last_ts_us: 50_000,
+            times_s: t2.to_vec(),
+            coeffs_x: c2.clone(),
+            coeffs_y: c2,
+        };
+        assert!((seg2.eval(25_000.0).x - lin(0.025)).abs() < 1e-12);
+        // Exact zero at frame center
+        let anchor = PhysicalFrameAnchor {
+            segment: &seg,
+            frame_time_ms: 1120.0,
+            frame_value: seg.eval(1_120_000.0),
+            delta_limit: 1.0,
+            inverted: false,
+        };
+        assert_eq!(anchor.delta_at(1120.0), nalgebra::Vector2::zeros());
+    }
+
+    #[test]
+    fn physical_delta_decouples_retained_rotation_and_respects_segments_and_reference_zero() {
+        let samples = walk(1.0, 100.0);
+        let path: BTreeMap<_, _> = samples.iter().map(|s| {
+            let t = s.timestamp_us as f64 / 1e6;
+            (s.timestamp_us, super::super::Quat64::from_euler_angles(
+                0.005 * (std::f64::consts::TAU * 2.0 * t).sin(),
+                0.004 * (std::f64::consts::TAU * 1.5 * t).cos(),
+                0.0,
+            ))
+        }).collect();
+        let config = TranslationConfig { row_mode: TranslationRowMode::Physical, ..TranslationConfig::DEFAULT };
+        let plain = built(samples.clone(), Default::default(), 0.0);
+        let mut with_rot = built(samples.clone(), Default::default(), 0.0);
+        assert!(with_rot.rebuild_with_output_path(0.0, &path, 9, &|| false));
+
+        // Retained rotation moves the frame shift curve substantially, but leaves physical intra-frame delta identical.
+        let mut max_shift_diff = 0.0_f64;
+        for i in 100..200 {
+            let frame_ms = samples[i].timestamp_us as f64 / 1000.0;
+            max_shift_diff = max_shift_diff.max((with_rot.shift_at(frame_ms) - plain.shift_at(frame_ms)).norm());
+            for dt in [-12.0, -4.0, 0.0, 4.0, 12.0] {
+                let a = plain.physical_camera_delta_at(frame_ms + dt, frame_ms, 1080.0, 1400.0, false, &config);
+                let b = with_rot.physical_camera_delta_at(frame_ms + dt, frame_ms, 1080.0, 1400.0, false, &config);
+                assert_eq!(a.x.to_bits(), b.x.to_bits(), "frame={frame_ms} dt={dt}");
+                assert_eq!(a.y.to_bits(), b.y.to_bits(), "frame={frame_ms} dt={dt}");
+            }
+        }
+        assert!(max_shift_diff > 1e-3, "retained rotation must affect shift_at: {max_shift_diff}");
+        assert!(plain.physical_camera_delta_at(5012.0, 5000.0, 1080.0, 1400.0, false, &config).norm() > 1e-4);
+
+        // reference == 0 means infinity layer -> zero physical intra-frame delta.
+        let mut zero_ref = built(samples.clone(), OpticalTranslationSettings { reference: 0.0, ..Default::default() }, 0.0);
+        assert!(zero_ref.rebuild_with_output_path(0.0, &path, 9, &|| false));
+        for dt in [-12.0, 0.0, 12.0] {
+            assert_eq!(zero_ref.physical_camera_delta_at(5000.0 + dt, 5000.0, 1080.0, 1400.0, false, &config), nalgebra::Vector2::zeros());
+        }
+
+        // Segments stay isolated and gaps between segments return zero.
+        let mut seg_samples = walk(1.0, 100.0);
+        seg_samples.truncate(90);
+        let seg0_only = built(seg_samples.clone(), Default::default(), 2.0);
+        seg_samples.extend((120..210).map(|i| TranslationSample {
+            timestamp_us: (i as f64 / 30.0 * 1e6) as i64,
+            ref_inv_depth: 0.01,
+            confidence: 1.0,
+            track_age_s: 100.0,
+            segment: 1,
+            layer_motion: [-0.01, 0.005],
+            far_beta: 2.0,
+            weight: 1.0,
+            ..geometry_sample()
+        }));
+        let both = built(seg_samples, Default::default(), 2.0);
+        for i in 5..85 {
+            let ms = i as f64 / 30.0 * 1000.0;
+            assert_eq!(
+                both.physical_camera_delta_at(ms + 8.0, ms, 1080.0, 1400.0, false, &config),
+                seg0_only.physical_camera_delta_at(ms + 8.0, ms, 1080.0, 1400.0, false, &config),
+            );
+        }
+        assert_eq!(both.physical_camera_delta_at(3508.0, 3500.0, 1080.0, 1400.0, false, &config), nalgebra::Vector2::zeros());
+
+        // Depth-segment scale jump preserves physical delta in image units.
+        let base: Vec<_> = (0..180).map(|i| TranslationSample {
+            layer_motion: [0.001 * (i as f32 * 0.13).sin(), -0.002],
+            layer_scale_rate: 0.0003,
+            far_beta: 1.0,
+            auto_beta: 1.0,
+            depth_segment: u32::from(i >= 90),
+            weight: if (85..95).contains(&i) { 0.0 } else { 1.0 },
+            ..sample(i)
+        }).collect();
+        let mut scaled = base.clone();
+        for s in &mut scaled[90..] {
+            for v in &mut s.layer_motion { *v *= 32.0; }
+            s.layer_scale_rate *= 32.0;
+            s.far_beta /= 32.0;
+            s.auto_beta /= 32.0;
+        }
+        for auto in [false, true] {
+            let settings = OpticalTranslationSettings { auto, ..Default::default() };
+            let a = OpticalTranslation::new(base.clone(), settings);
+            let b = OpticalTranslation::new(scaled.clone(), settings);
+            for i in 5..175 {
+                let frame_ms = base[i].timestamp_us as f64 / 1000.0;
+                for dt in [-10.0, 10.0] {
+                    let da = a.physical_camera_delta_at(frame_ms + dt, frame_ms, 2160.0, 4616.63, false, &config);
+                    let db = b.physical_camera_delta_at(frame_ms + dt, frame_ms, 2160.0, 4616.63, false, &config);
+                    assert!((da - db).norm() * 4616.63 < 0.01, "auto={auto} i={i} dt={dt}: {da:?} vs {db:?}");
+                }
+            }
         }
     }
 }
