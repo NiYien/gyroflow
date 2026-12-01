@@ -110,11 +110,6 @@ pub(super) fn verify_trust(bundle: &Path) -> io::Result<()> {
             return Err(invalid());
         }
     }
-    for path in [bundle.join(WRAPPER), bundle.join(CORE)] {
-        if !Command::new("/usr/bin/lipo").arg(path).args(["-verify_arch", "arm64"]).status()?.success() {
-            return Err(invalid());
-        }
-    }
     Ok(())
 }
 

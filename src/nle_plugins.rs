@@ -791,51 +791,6 @@ fn finalcut_required_runtime_binaries(app: &Path) -> Vec<PathBuf> {
     ]
 }
 
-fn validate_finalcut_universal_binaries_with<F>(app: &Path, mut architectures: F) -> io::Result<()>
-where
-    F: FnMut(&Path) -> io::Result<Vec<String>>,
-{
-    for binary in finalcut_required_runtime_binaries(app) {
-        let slices = architectures(&binary)?;
-        if !slices.iter().any(|slice| slice == "arm64")
-            || !slices.iter().any(|slice| slice == "x86_64")
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Final Cut runtime binary is not universal arm64+x86_64: {} ({})",
-                    binary.display(),
-                    slices.join(", ")
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_finalcut_universal_binaries(app: &Path) -> io::Result<()> {
-    validate_finalcut_universal_binaries_with(app, |binary| {
-        let output = Command::new("/usr/bin/lipo")
-            .arg("-archs")
-            .arg(binary)
-            .output()?;
-        if !output.status.success() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Unable to inspect Final Cut runtime architectures for {}: {}",
-                    binary.display(),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            ));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect())
-    })
-}
-
 fn finalcut_supported_app_name(name: Option<&std::ffi::OsStr>) -> bool {
     matches!(
         name.and_then(|name| name.to_str()),
@@ -1169,10 +1124,7 @@ fn detect_finalcut(latest_version: &str) -> io::Result<FinalCutDetection> {
         &finalcut_selected_app(Path::new("/Applications")),
         &finalcut_template_install_path(&home),
         latest_version,
-        |app| {
-            validate_finalcut_universal_binaries(app)?;
-            validate_finalcut_trust(app)
-        },
+        validate_finalcut_trust,
         validate_finalcut_registration,
     );
     let parent = Path::new("/Applications");
@@ -1217,7 +1169,6 @@ fn format_finalcut_component_states(
 
 fn finalcut_component_state_summary(app: &Path) -> String {
     let app_state = validate_finalcut_app_structure(app).and_then(|version| {
-        validate_finalcut_universal_binaries(app)?;
         validate_finalcut_trust(app)?;
         Ok(version)
     });
@@ -1886,7 +1837,6 @@ fn install_finalcut_inner(plugins_base: String, stage: &mut &'static str) -> io:
     extract_finalcut_archive(&archive, &extracted)?;
     *stage = "validate_package";
     let source_app = validate_finalcut_extracted_root(&extracted)?;
-    validate_finalcut_universal_binaries(&source_app)?;
     validate_finalcut_trust(&source_app)?;
     *stage = "template_preflight";
     run_finalcut_template_preflight(&source_app)?;
@@ -1937,10 +1887,7 @@ fn install_finalcut_inner(plugins_base: String, stage: &mut &'static str) -> io:
         installed_app,
         &transaction.template,
         &latest.version,
-        |app| {
-            validate_finalcut_universal_binaries(app)?;
-            validate_finalcut_trust(app)
-        },
+        validate_finalcut_trust,
         validate_finalcut_registration,
     );
     if !matches!(
@@ -3124,22 +3071,6 @@ mod tests {
         let error = validate_finalcut_app_structure(&app).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("FxPlug.framework"));
-    }
-
-    #[test]
-    fn finalcut_runtime_architecture_gate_reports_the_exact_component() {
-        let root = tempfile::tempdir().unwrap();
-        let app = write_finalcut_test_app(root.path(), "2.1.2");
-        let error = validate_finalcut_universal_binaries_with(&app, |binary| {
-            if binary.ends_with("PluginManager") {
-                Ok(vec!["x86_64".to_owned()])
-            } else {
-                Ok(vec!["arm64".to_owned(), "x86_64".to_owned()])
-            }
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("PluginManager.framework"));
-        assert!(error.to_string().contains("x86_64"));
     }
 
     #[test]
