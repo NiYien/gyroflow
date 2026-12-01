@@ -1897,7 +1897,21 @@ impl Controller {
             let mut duration_ms = vid.duration;
             let mut fps = vid.frameRate;
             let frame_count = vid.frameCount as usize;
-            let video_size = (vid.videoWidth as usize, vid.videoHeight as usize);
+            let reported_size = (vid.videoWidth as usize, vid.videoHeight as usize);
+            let video_size = resolve_loaded_video_size(&input_url, reported_size);
+            if video_size != reported_size {
+                ::log::warn!(
+                    target: "video.load",
+                    "video_file_loaded: corrected BRAW dimensions from {}x{} to {}x{}",
+                    reported_size.0,
+                    reported_size.1,
+                    video_size.0,
+                    video_size.1,
+                );
+                // Keep QML telemetry/video-info callers aligned without re-triggering metadataChanged.
+                vid.videoWidth = video_size.0 as u32;
+                vid.videoHeight = video_size.1 as u32;
+            }
 
             // For image sequences, MDK may report wrong fps/duration (defaults to 25fps).
             // Use the fps from telemetry or user input instead.
@@ -6938,6 +6952,23 @@ impl Filesystem {
     }
 }
 
+/// Recover BRAW source dimensions from the container when preview players report
+/// a downscaled size in `videoLoaded` (e.g. macOS where `captureSourceVideoInfo`
+/// is not enabled). Keeps `.r3d`/`.nev` and non-BRAW preview dimensions intact.
+fn resolve_loaded_video_size(input_url: &str, reported: (usize, usize)) -> (usize, usize) {
+    if reported.0 > 0
+        && reported.1 > 0
+        && filesystem::get_filename(input_url)
+            .to_ascii_lowercase()
+            .ends_with(".braw")
+    {
+        if let Some((w, h)) = crate::util::peek_container_size_from_url(input_url) {
+            return (w as usize, h as usize);
+        }
+    }
+    reported
+}
+
 /// Parse telemetry creation date string "yyyy:MM:dd HH:mm:ss" or "yyyy:MM:dd HH:mm:ss.SSS" to Unix milliseconds.
 fn parse_creation_date_to_millis(date_str: &str) -> Option<i64> {
     let (base, subsec_ms) = if let Some(dot_pos) = date_str.rfind('.') {
@@ -6954,4 +6985,62 @@ fn parse_creation_date_to_millis(date_str: &str) -> Option<i64> {
     };
     let naive = chrono::NaiveDateTime::parse_from_str(base, "%Y:%m:%d %H:%M:%S").ok()?;
     Some(naive.and_utc().timestamp_millis() + subsec_ms)
+}
+
+#[cfg(test)]
+mod braw_preview_size_tests {
+    use super::resolve_loaded_video_size;
+    use gyroflow_core::filesystem::path_to_url;
+
+    fn mp4_tkhd_container(w: u32, h: u32) -> Vec<u8> {
+        fn atom(name: &[u8; 4], payload: Vec<u8>) -> Vec<u8> {
+            [((payload.len() + 8) as u32).to_be_bytes().as_slice(), name, &payload].concat()
+        }
+        let mut mvhd = vec![0; 100];
+        mvhd[12..16].copy_from_slice(&50000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&1000u32.to_be_bytes());
+        let mut tkhd = vec![0; 84];
+        tkhd[3] = 3;
+        tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+        tkhd[20..24].copy_from_slice(&1000u32.to_be_bytes());
+        for offset in [40, 56] {
+            tkhd[offset..offset + 4].copy_from_slice(&65536u32.to_be_bytes());
+        }
+        tkhd[72..76].copy_from_slice(&0x40000000u32.to_be_bytes());
+        tkhd[76..80].copy_from_slice(&(w << 16).to_be_bytes());
+        tkhd[80..84].copy_from_slice(&(h << 16).to_be_bytes());
+        let mut mdhd = vec![0; 24];
+        mdhd[12..16].copy_from_slice(&50000u32.to_be_bytes());
+        mdhd[16..20].copy_from_slice(&1000u32.to_be_bytes());
+        let mut hdlr = vec![0; 25];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let mdia = atom(b"mdia", [atom(b"mdhd", mdhd), atom(b"hdlr", hdlr)].concat());
+        let trak = atom(b"trak", [atom(b"tkhd", tkhd), mdia].concat());
+        let moov = atom(b"moov", [atom(b"mvhd", mvhd), trak].concat());
+        [atom(b"ftyp", b"isom\0\0\0\0isom".to_vec()), moov].concat()
+    }
+
+    #[test]
+    fn resolve_loaded_video_size_corrects_valid_braw_and_preserves_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = mp4_tkhd_container(3536, 2656);
+
+        let braw_path = dir.path().join("Video Assist_0041.braw");
+        std::fs::write(&braw_path, &bytes).unwrap();
+        let braw_url = path_to_url(braw_path.to_str().unwrap());
+        assert_eq!(resolve_loaded_video_size(&braw_url, (442, 332)), (3536, 2656));
+        assert_eq!(resolve_loaded_video_size(&braw_url, (0, 0)), (0, 0));
+        assert_eq!(resolve_loaded_video_size(&braw_url, (0, 332)), (0, 332));
+        assert_eq!(resolve_loaded_video_size(&braw_url, (442, 0)), (442, 0));
+
+        let r3d_path = dir.path().join("DSC_4773.r3d");
+        std::fs::write(&r3d_path, &bytes).unwrap();
+        let r3d_url = path_to_url(r3d_path.to_str().unwrap());
+        assert_eq!(resolve_loaded_video_size(&r3d_url, (2016, 1134)), (2016, 1134));
+
+        let mp4_path = dir.path().join("clip.mp4");
+        std::fs::write(&mp4_path, &bytes).unwrap();
+        let mp4_url = path_to_url(mp4_path.to_str().unwrap());
+        assert_eq!(resolve_loaded_video_size(&mp4_url, (1920, 1080)), (1920, 1080));
+    }
 }

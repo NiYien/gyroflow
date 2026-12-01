@@ -1557,34 +1557,41 @@ pub fn peek_container_rotation_from_url(url: &str) -> i32 {
     }
 }
 
-// Probe the container frame size of an `.r3d` or `.nev` file via telemetry-parser's
-// mp4parse path. Returns `Some((width, height))` from the MP4 `tkhd` track
-// dimensions on success, `None` on any failure (open, parse, RED2 container,
-// zero dimension).
+// Probe the container frame size of a `.braw`, `.r3d`, or `.nev` file. Returns
+// `Some((width, height))` on success, `None` on any failure (open, parse, RED2
+// container, zero dimension).
 //
-// Nikon `.r3d` and `.nev` use MP4 source dimensions independently of MDK's
-// current decode scale. Real RED2-container R3D files fail
-// `parse_mp4` and we return `None`, so MDK's value persists for them.
+// `.braw` reads `moov/meta` (`crop_size` rounded to 8 px and rotated 90/270
+// like the Blackmagic RAW SDK, falling back to video `tkhd`) structurally via
+// `peek_braw_source_size`, avoiding `parse_mp4` sample-table scans.
+// Nikon `.r3d` and `.nev` use `telemetry-parser`'s `tkhd` path independently of
+// MDK's decode scale; real RED2-container R3D files fail `parse_mp4` and
+// return `None`, so MDK's value persists for them.
 pub fn peek_container_size_from_url(url: &str) -> Option<(u32, u32)> {
     let filename = gyroflow_core::filesystem::get_filename(url);
     let lower = filename.to_ascii_lowercase();
-    if !lower.ends_with(".r3d") && !lower.ends_with(".nev") {
+    let is_braw = lower.ends_with(".braw");
+    if !is_braw && !lower.ends_with(".r3d") && !lower.ends_with(".nev") {
         return None;
     }
     let scheme = url.split("://").next().unwrap_or("");
     match gyroflow_core::filesystem::open_file(url, false, false) {
         Ok(mut file) => {
             let filesize = file.size;
-            match gyroflow_core::util::get_video_metadata(file.get_file(), filesize, url) {
-                Ok(md) => {
-                    if md.width > 0 && md.height > 0 {
-                        ::log::info!(
-                            target: "video.load",
-                            "peek_container_size: filename={} scheme={} width={} height={}",
-                            filename, scheme, md.width, md.height,
-                        );
-                        Some((md.width as u32, md.height as u32))
-                    } else {
+            let size = if is_braw {
+                let s = gyroflow_core::util::peek_braw_source_size(file.get_file(), filesize as u64);
+                if s.is_none() {
+                    ::log::warn!(
+                        target: "video.load",
+                        "peek_container_size: BRAW container dimensions unavailable for filename={} scheme={}",
+                        filename, scheme,
+                    );
+                }
+                s
+            } else {
+                match gyroflow_core::util::get_video_metadata(file.get_file(), filesize, url) {
+                    Ok(md) if md.width > 0 && md.height > 0 => Some((md.width as u32, md.height as u32)),
+                    Ok(md) => {
                         ::log::warn!(
                             target: "video.load",
                             "peek_container_size: telemetry-parser returned zero dimensions for filename={} scheme={} width={} height={}",
@@ -1592,16 +1599,24 @@ pub fn peek_container_size_from_url(url: &str) -> Option<(u32, u32)> {
                         );
                         None
                     }
+                    Err(e) => {
+                        ::log::warn!(
+                            target: "video.load",
+                            "peek_container_size: telemetry-parser failed for filename={} scheme={}: {}",
+                            filename, scheme, e,
+                        );
+                        None
+                    }
                 }
-                Err(e) => {
-                    ::log::warn!(
-                        target: "video.load",
-                        "peek_container_size: telemetry-parser failed for filename={} scheme={}: {}",
-                        filename, scheme, e,
-                    );
-                    None
-                }
+            };
+            if let Some((w, h)) = size {
+                ::log::info!(
+                    target: "video.load",
+                    "peek_container_size: filename={} scheme={} width={} height={}",
+                    filename, scheme, w, h,
+                );
             }
+            size
         }
         Err(e) => {
             ::log::warn!(

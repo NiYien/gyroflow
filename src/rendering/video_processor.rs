@@ -24,10 +24,10 @@ pub struct VideoProcessor<'a> {
 
 fn correct_raw_source_size(url: &str, info: &mut VideoInfo) {
     let filename = gyroflow_core::filesystem::get_filename(url).to_ascii_lowercase();
-    // Nikon R3D/NEV can report the decoder's reduced image as the source size.
-    // Even a reduced 4K/8K frame can exceed the old small-image threshold.
-    // Use valid MP4 source dimensions; native RED keeps the decoder's result.
-    if filename.ends_with(".r3d") || filename.ends_with(".nev") {
+    // BRAW and Nikon R3D/NEV can report the decoder's reduced image as the source size.
+    // Even a reduced 4K/8K or 1/8 frame breaks sync geometry against full-res focal lengths.
+    // Use structured container dimensions; native RED keeps the decoder's result.
+    if filename.ends_with(".braw") || filename.ends_with(".r3d") || filename.ends_with(".nev") {
         if let Some((w, h)) = crate::util::peek_container_size_from_url(url) {
             info.width = w;
             info.height = h;
@@ -136,19 +136,21 @@ impl<'a> VideoProcessor<'a> {
                 },
             );
             let succeeded = pollster::block_on(rx.receive()).unwrap_or(false);
-            info.borrow_mut().rotation = mdk.mdk.getRotation();
+            if succeeded {
+                info.borrow_mut().rotation = mdk.mdk.getRotation();
 
-            // Nikon ZR .r3d is MP4 with NR3D codec; MDK's R3D plugin returns 0
-            // for rotation. Peek the tkhd.matrix via telemetry-parser as a
-            // fallback so the batch render path mirrors the QML preview.
-            if filename.to_lowercase().ends_with(".r3d") && info.borrow().rotation == 0 {
-                let peeked = crate::util::peek_container_rotation_from_url(url);
-                if peeked != 0 {
-                    info.borrow_mut().rotation = peeked;
+                // Nikon ZR .r3d is MP4 with NR3D codec; MDK's R3D plugin returns 0
+                // for rotation. Peek the tkhd.matrix via telemetry-parser as a
+                // fallback so the batch render path mirrors the QML preview.
+                if filename.to_lowercase().ends_with(".r3d") && info.borrow().rotation == 0 {
+                    let peeked = crate::util::peek_container_rotation_from_url(url);
+                    if peeked != 0 {
+                        info.borrow_mut().rotation = peeked;
+                    }
                 }
-            }
 
-            correct_raw_source_size(url, &mut info.borrow_mut());
+                correct_raw_source_size(url, &mut info.borrow_mut());
+            }
 
             std::thread::sleep(std::time::Duration::from_millis(100));
             mdk.mdk.stopProcessing(0);
@@ -251,6 +253,70 @@ mod tests {
         [atom(b"ftyp", b"isom\0\0\0\0isom".to_vec()), moov].concat()
     }
 
+    fn braw_container(
+        tkhd_w: u32,
+        tkhd_h: u32,
+        entries: &[(&str, u32, Vec<u8>)],
+        extra_moov_padding: usize,
+        trailing_bytes: &[u8],
+    ) -> Vec<u8> {
+        fn atom(name: &[u8; 4], payload: Vec<u8>) -> Vec<u8> {
+            [((payload.len() + 8) as u32).to_be_bytes().as_slice(), name, &payload].concat()
+        }
+        let mut mvhd = vec![0; 100];
+        mvhd[12..16].copy_from_slice(&50000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&50000u32.to_be_bytes());
+        let mut tkhd = vec![0; 84];
+        tkhd[3] = 3;
+        tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+        tkhd[20..24].copy_from_slice(&1000u32.to_be_bytes());
+        for offset in [40, 56] {
+            tkhd[offset..offset + 4].copy_from_slice(&65536u32.to_be_bytes());
+        }
+        tkhd[72..76].copy_from_slice(&0x40000000u32.to_be_bytes());
+        tkhd[76..80].copy_from_slice(&(tkhd_w << 16).to_be_bytes());
+        tkhd[80..84].copy_from_slice(&(tkhd_h << 16).to_be_bytes());
+        let mut mdhd = vec![0; 24];
+        mdhd[12..16].copy_from_slice(&50000u32.to_be_bytes());
+        mdhd[16..20].copy_from_slice(&1000u32.to_be_bytes());
+        let mut hdlr_vide = vec![0; 25];
+        hdlr_vide[8..12].copy_from_slice(b"vide");
+        let mdia = atom(b"mdia", [atom(b"mdhd", mdhd), atom(b"hdlr", hdlr_vide)].concat());
+        let trak = atom(b"trak", [atom(b"tkhd", tkhd), mdia].concat());
+
+        let mut hdlr_mdta = vec![0; 25];
+        hdlr_mdta[8..12].copy_from_slice(b"mdta");
+        let mut keys_payload = vec![0u8; 8];
+        keys_payload[4..8].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+        for (k, _, _) in entries {
+            keys_payload.extend(atom(b"mdta", k.as_bytes().to_vec()));
+        }
+        let mut ilst_payload = Vec::new();
+        for (i, (_, typ, val)) in entries.iter().enumerate() {
+            let mut data_payload = Vec::with_capacity(8 + val.len());
+            data_payload.extend(typ.to_be_bytes());
+            data_payload.extend(0u32.to_be_bytes());
+            data_payload.extend(val);
+            let data_box = atom(b"data", data_payload);
+            let item_id = ((i + 1) as u32).to_be_bytes();
+            ilst_payload.extend(atom(&item_id, data_box));
+        }
+        let meta = atom(
+            b"meta",
+            [atom(b"hdlr", hdlr_mdta), atom(b"keys", keys_payload), atom(b"ilst", ilst_payload)].concat(),
+        );
+        let mut moov_children = vec![atom(b"mvhd", mvhd), trak, meta];
+        if extra_moov_padding > 0 {
+            moov_children.push(atom(b"free", vec![0u8; extra_moov_padding]));
+        }
+        [
+            atom(b"ftyp", b"isom\0\0\0\0isom".to_vec()),
+            atom(b"moov", moov_children.concat()),
+            trailing_bytes.to_vec(),
+        ]
+        .concat()
+    }
+
     fn probe(dir: &std::path::Path, name: &str, bytes: &[u8], size: (u32, u32)) -> VideoInfo {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -276,13 +342,71 @@ mod tests {
     }
 
     #[test]
+    fn raw_size_fallback_reads_braw_container_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let crop = |w: f32, h: f32| [w.to_be_bytes(), h.to_be_bytes()].concat();
+
+        let s1h_bytes = braw_container(
+            3600,
+            2700,
+            &[
+                ("manufacturer", 1, b"Panasonic".to_vec()),
+                ("encoder_device_manufacturer", 1, b"Blackmagic Design".to_vec()),
+                ("braw_compression_ratio", 1, b"12:1".to_vec()),
+                ("crop_size", 70, crop(3536.0, 2656.0)),
+            ],
+            24 * 1024,
+            b"stale_tail",
+        );
+        let native_bytes = braw_container(
+            2912,
+            1528,
+            &[
+                ("manufacturer", 1, b"Blackmagic Design".to_vec()),
+                ("braw_codec_bitrate", 77, 100u32.to_be_bytes().to_vec()),
+                ("crop_size", 71, crop(2868.0, 1512.0)),
+            ],
+            0,
+            b"",
+        );
+        let rotated_bytes = braw_container(
+            3536,
+            2656,
+            &[
+                ("manufacturer", 1, b"Blackmagic Design".to_vec()),
+                ("braw_compression_ratio", 1, b"8:1".to_vec()),
+                ("crop_size", 70, crop(3536.0, 2656.0)),
+                ("rotation", 77, 90u32.to_be_bytes().to_vec()),
+            ],
+            0,
+            b"",
+        );
+        let bare_tkhd_bytes = container(3536, 2656);
+
+        for name in ["clip.BRAW", "clip.braw"] {
+            for decoded_size in [(442, 332), (1768, 1328), (3536, 2656)] {
+                let info = probe(dir.path(), name, &s1h_bytes, decoded_size);
+                assert_eq!((info.width, info.height), (3536, 2656), "{name} s1h {decoded_size:?}");
+            }
+            let native_info = probe(dir.path(), name, &native_bytes, (358, 189));
+            assert_eq!((native_info.width, native_info.height), (2864, 1512), "{name} native");
+
+            let rotated_info = probe(dir.path(), name, &rotated_bytes, (332, 442));
+            assert_eq!((rotated_info.width, rotated_info.height), (2656, 3536), "{name} rotated");
+
+            let tkhd_info = probe(dir.path(), name, &bare_tkhd_bytes, (442, 332));
+            assert_eq!((tkhd_info.width, tkhd_info.height), (3536, 2656), "{name} bare tkhd");
+        }
+    }
+
+    #[test]
     fn raw_size_fallback_uses_container_dimensions_and_preserves_other_formats() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["clip.NEV", "clip.R3D"] {
             let info = probe(dir.path(), name, &container(6060, 3410), (6048, 3402));
             assert_eq!((info.width, info.height), (6060, 3410));
         }
-        for name in ["clip.BRAW", "clip.MP4", "clip.CRM"] {
+        for name in ["clip.MP4", "clip.CRM"] {
             let info = probe(dir.path(), name, &container(6048, 3402), (378, 212));
             assert_eq!((info.width, info.height), (378, 212));
         }
@@ -292,10 +416,33 @@ mod tests {
     fn raw_size_fallback_preserves_size_when_container_is_unusable() {
         let dir = tempfile::tempdir().unwrap();
         for bytes in [b"RED2".to_vec(), container(0, 3402), container(6048, 0)] {
-            for name in ["clip.NEV", "clip.R3D"] {
+            for name in ["clip.NEV", "clip.R3D", "clip.BRAW", "clip.braw"] {
                 let info = probe(dir.path(), name, &bytes, (378, 212));
                 assert_eq!((info.width, info.height), (378, 212));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires GYROFLOW_BRAW_TEST_FILE and GYROFLOW_BRAW_TEST_SIZE=width,height"]
+    fn braw_correct_raw_source_size_recovers_from_one_eighth_mdk_dimensions() {
+        let source = std::env::var("GYROFLOW_BRAW_TEST_FILE").unwrap();
+        let expected: Vec<u32> = std::env::var("GYROFLOW_BRAW_TEST_SIZE").unwrap()
+            .split(',').map(|v| v.parse().unwrap()).collect();
+        assert_eq!(expected.len(), 2);
+        let expected = (expected[0], expected[1]);
+        let url = gyroflow_core::filesystem::path_to_url(&source);
+        let mut info = VideoInfo {
+            width: expected.0 / 8,
+            height: expected.1 / 8,
+            fps: 50.0,
+            duration_ms: 6260.0,
+            frame_count: 313,
+            rotation: 0,
+            ..Default::default()
+        };
+        correct_raw_source_size(&url, &mut info);
+        assert_eq!((info.width, info.height), expected);
+        assert_eq!((info.fps, info.duration_ms, info.frame_count, info.rotation), (50.0, 6260.0, 313, 0));
     }
 }
