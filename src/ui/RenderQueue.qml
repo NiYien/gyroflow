@@ -1274,8 +1274,9 @@ Item {
                 // dt.add and r3dSeqLoader can't sort synchronously because
                 // add_file is async — the queue is still empty at that point.
                 render_queue.sort_jobs_by_filename();
-                if (r3dSeqLoader.waiting) {
+                if (r3dSeqLoader.waiting && r3dSeqLoader.waitingJobId === job_id) {
                     r3dSeqLoader.waiting = false;
+                    r3dSeqLoader.waitingJobId = 0;
                     r3dSeqLoader.loadNext();
                 }
                 loader.updateStatus();
@@ -1290,8 +1291,9 @@ Item {
                 delete loader.pendingJobs[job_id];
                 if (reason === "duplicate") loader.duplicateFiles.push(filename);
                 else loader.skippedFiles.push(filename);
-                if (r3dSeqLoader.waiting) {
+                if (r3dSeqLoader.waiting && r3dSeqLoader.waitingJobId === job_id) {
                     r3dSeqLoader.waiting = false;
+                    r3dSeqLoader.waitingJobId = 0;
                     r3dSeqLoader.loadNext();
                 }
                 loader.updateStatus();
@@ -1312,8 +1314,9 @@ Item {
                     }
                 }
                 delete loader.pendingJobs[job_id];
-                if (r3dSeqLoader.waiting) {
+                if (r3dSeqLoader.waiting && r3dSeqLoader.waitingJobId === job_id) {
                     r3dSeqLoader.waiting = false;
+                    r3dSeqLoader.waitingJobId = 0;
                     r3dSeqLoader.loadNext();
                 }
                 loader.updateStatus();
@@ -3207,6 +3210,16 @@ Item {
             if (!urls.length) return;
 
             try {
+                const filteredJson = render_queue.filter_r3d_spanned_parts(
+                    JSON.stringify(urls.map(u => u.toString()))
+                );
+                urls = JSON.parse(filteredJson);
+            } catch (e) {
+                console.log("filter_r3d_spanned_parts failed:", e);
+            }
+            if (!urls.length) return;
+
+            try {
                 const jsonlPairs = JSON.parse(render_queue.jsonl_video_pairs(
                     JSON.stringify(urls.map(u => u.toString())),
                     JSON.stringify(fileDialog.extensions)
@@ -3726,18 +3739,29 @@ Item {
         }
     }
 
-    // R3D sequential loader: loads R3D files one at a time to avoid REDline SDK concurrent crash
+    // R3D sequential loader: loads R3D files one at a time to avoid RED SDK concurrent crash.
+    // Tracks waitingJobId so duplicate added signals (e.g. default preset apply_preset) or
+    // unrelated non-R3D jobs cannot advance the queue prematurely.
     QtObject {
         id: r3dSeqLoader;
         property var queue: []
         property string additional: ""
         property var gyroByVideo: ({})
         property bool waiting: false
+        property real waitingJobId: 0
         function startSequential(urls: list<url>, additionalData: string, gyroByVideoArg: var): void {
+            if (waiting && waitingJobId > 0) {
+                queue = queue.concat([...urls]);
+                additional = additionalData;
+                const extraGyro = gyroByVideoArg || {};
+                gyroByVideo = Object.assign({}, gyroByVideo, extraGyro);
+                return;
+            }
             queue = [...urls];
             additional = additionalData;
             gyroByVideo = gyroByVideoArg || {};
             waiting = false;
+            waitingJobId = 0;
             loadNext();
         }
         function loadNext(): void {
@@ -3745,11 +3769,12 @@ Item {
                 // Filename sort happens in onAdded for each R3D added.
                 return;
             }
-            waiting = true;
             const url = queue.shift();
             const job_id = render_queue.add_file(url.toString(), gyroByVideo[url.toString()] || "", additional);
             if (window.useMobileWorkspace) window.rememberMobileDefaults(job_id, url.toString());
             if (job_id > 0) {
+                waiting = true;
+                waitingJobId = job_id;
                 root.trackPendingFile(job_id, url.toString());
                 loader.updateStatus();
             } else Qt.callLater(loadNext);

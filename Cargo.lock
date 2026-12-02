@@ -8413,7 +8413,7 @@ dependencies = [
 [[package]]
 name = "telemetry-parser"
 version = "0.3.0"
-source = "git+https://github.com/NiYien/telemetry-parser.git?branch=niyien#1e95c69cf3a9b2a7fd03d1488fdf4b36b5696c63"
+source = "git+https://github.com/NiYien/telemetry-parser.git?branch=niyien#4c53a372e2e13f63e7baf992b7730bfdc4ca32dc"
 dependencies = [
  "argh",
  "byteorder",

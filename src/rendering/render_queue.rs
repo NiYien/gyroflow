@@ -2322,6 +2322,7 @@ pub struct RenderQueue {
         qt_method!(fn(&self, urls_json: String, extensions_json: String) -> QString),
     filter_raw_proxy_siblings:
         qt_method!(fn(&self, urls_json: String, extensions_json: String) -> QString),
+    filter_r3d_spanned_parts: qt_method!(fn(&self, urls_json: String) -> QString),
     filter_non_source_inputs: qt_method!(fn(&self, urls_json: String) -> QString),
     crm_proxy_pair: qt_method!(fn(&self, urls_json: String) -> QString),
     crm_proxy_pairs: qt_method!(fn(&self, urls_json: String) -> QString),
@@ -5520,16 +5521,15 @@ impl RenderQueue {
             }
         }
 
-        // [queue-batch-streamline T5] 输入视频去重：非编辑模式下跳过重复视频
+        // [queue-batch-streamline T5] Skip duplicate videos (including other parts
+        // of an already-queued spanned RED R3D clip) outside editing mode.
         if !editing {
             let mut duplicate = false;
             {
-                let new_url_normalized = filesystem::url_to_path(&video_url);
                 let q = self.queue.borrow();
                 for itm in q.iter() {
-                    let existing_normalized =
-                        filesystem::url_to_path(&itm.input_file.to_string());
-                    if existing_normalized == new_url_normalized {
+                    let existing_url = itm.input_file.to_string();
+                    if urls_match_same_video_or_r3d_clip(&existing_url, &video_url) {
                         ::log::info!("[queue-batch-streamline T5] 跳过重复视频: {}", video_url);
                         duplicate = true;
                         break;
@@ -9567,8 +9567,15 @@ impl RenderQueue {
                                 if !crate::cli::will_run_in_console() {
                                     // Don't fetch thumbs in the CLI
                                     let t_proc = std::time::Instant::now();
+                                    let thumb_decoder_options =
+                                        rendering::mdk_processor::r3d_probe_decoder_options(
+                                            video_url,
+                                        );
                                     let mut proc = match rendering::VideoProcessor::from_file(
-                                        video_url, false, 0, None,
+                                        video_url,
+                                        false,
+                                        0,
+                                        thumb_decoder_options,
                                     ) {
                                         Ok(proc) => proc,
                                         Err(e) => {
@@ -12271,6 +12278,7 @@ impl RenderQueue {
             .map(|p| filesystem::path_to_url(&p.to_string_lossy()))
             .collect();
         let urls = filter_raw_proxy_siblings_impl(&urls, &exts_lower);
+        let urls = collapse_r3d_spanned_parts_impl(&urls);
 
         // Final JSON: ordinary files first (preserving scan order), then sequence
         // entries.
@@ -12600,6 +12608,7 @@ impl RenderQueue {
         urls.sort();
         urls.dedup();
         let urls = filter_raw_proxy_siblings_impl(&urls, &exts_lower);
+        let urls = collapse_r3d_spanned_parts_impl(&urls);
 
         let items: Vec<serde_json::Value> = urls
             .iter()
@@ -12712,10 +12721,8 @@ impl RenderQueue {
         files.sort();
         subdirs.sort();
 
+        let mut dir_matches: Vec<std::path::PathBuf> = Vec::new();
         for p in files {
-            if out.len() >= max_results {
-                return;
-            }
             let ext_ok = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -12742,6 +12749,14 @@ impl RenderQueue {
                 if stem_matches {
                     continue;
                 }
+            }
+            dir_matches.push(p);
+        }
+        // Collapse spanned RED R3D parts per directory before counting toward
+        // max_results so large multi-part RDC folders do not exhaust the cap.
+        for p in collapse_r3d_spanned_part_paths(&dir_matches) {
+            if out.len() >= max_results {
+                return;
             }
             out.push(p);
         }
@@ -12886,6 +12901,21 @@ impl RenderQueue {
         if dropped > 0 {
             ::log::info!(
                 "[filter_raw_proxy_siblings] dropped {} proxy siblings ({} -> {} urls)",
+                dropped,
+                urls.len(),
+                result.len()
+            );
+        }
+        QString::from(serde_json::to_string(&result).unwrap_or_else(|_| "[]".to_string()))
+    }
+
+    fn filter_r3d_spanned_parts(&self, urls_json: String) -> QString {
+        let urls: Vec<String> = serde_json::from_str(&urls_json).unwrap_or_default();
+        let result = collapse_r3d_spanned_parts_impl(&urls);
+        let dropped = urls.len().saturating_sub(result.len());
+        if dropped > 0 {
+            ::log::info!(
+                "[filter_r3d_spanned_parts] collapsed {} spanned R3D parts ({} -> {} urls)",
                 dropped,
                 urls.len(),
                 result.len()
@@ -20018,6 +20048,303 @@ fn collapse_image_sequences(files: &[std::path::PathBuf]) -> Vec<CollapsedFileEn
         });
     }
     out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct R3dSpannedPart {
+    folder_key: String,
+    clip_key: String,
+    clip_raw: String,
+    ext_raw: String,
+    part_num: u32,
+}
+
+// Parse a RED spanned clip part filename (`<clip>_<NNN>.R3D`, case-insensitive
+// extension, 3 ASCII digits) matching the R3D SDK and `telemetry-parser`'s
+// `red::detect_all_parts` rule. Non-part names such as `<clip>_001 - Copy.R3D`
+// or 4-digit Nikon ZR filenames (`DSC_4773.R3D`) return None.
+fn parse_r3d_spanned_part_name(filename: &str) -> Option<(&str, u32, &str)> {
+    if filename.len() <= 4 {
+        return None;
+    }
+    let ext_start = filename.len() - 4;
+    if !filename.is_char_boundary(ext_start) {
+        return None;
+    }
+    let (stem, ext) = filename.split_at(ext_start);
+    if !ext.eq_ignore_ascii_case(".r3d") {
+        return None;
+    }
+    let (clip, digits) = stem.rsplit_once('_')?;
+    if clip.is_empty() || digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let part_num = digits.parse::<u32>().ok()?;
+    Some((clip, part_num, ext))
+}
+
+fn parse_r3d_spanned_part(url: &str) -> Option<R3dSpannedPart> {
+    if is_ignored_system_file_url(url) {
+        return None;
+    }
+    let filename = filesystem::get_filename(url);
+    let (clip, part_num, ext) = parse_r3d_spanned_part_name(&filename)?;
+    let folder_key = raw_proxy_folder_key(url)?;
+    if folder_key.is_empty() {
+        return None;
+    }
+    let clip_key = if cfg!(windows) {
+        clip.to_ascii_lowercase()
+    } else {
+        clip.to_string()
+    };
+    Some(R3dSpannedPart {
+        folder_key,
+        clip_key,
+        clip_raw: clip.to_string(),
+        ext_raw: ext.to_string(),
+        part_num,
+    })
+}
+
+// Nikon ZR ships `.r3d` files in an MP4/ISOBMFF container (`ftyp` box at
+// bytes 4..8) where every file is an independent clip, unlike RED2 spanned
+// clips. Check the 8-byte header only when a folder has >=2 candidate parts so
+// single-part clips incur zero extra I/O.
+fn is_standalone_isobmff_r3d_path(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).is_ok() && &header[4..8] == b"ftyp"
+}
+
+fn local_path_for_r3d_url(url: &str) -> Option<std::path::PathBuf> {
+    if url.contains("://") && !url.to_ascii_lowercase().starts_with("file://") {
+        return None;
+    }
+    let path = filesystem::url_to_path(url);
+    if path.is_empty() {
+        return None;
+    }
+    let pb = std::path::PathBuf::from(path);
+    pb.is_file().then_some(pb)
+}
+
+fn find_r3d_part_file(
+    dir: &std::path::Path,
+    clip_raw: &str,
+    part_num: u32,
+    ext_raw: &str,
+) -> Option<std::path::PathBuf> {
+    let exact = dir.join(format!("{clip_raw}_{part_num:03}{ext_raw}"));
+    if exact.is_file() {
+        return Some(exact);
+    }
+    for alt_ext in [".R3D", ".r3d"] {
+        if alt_ext == ext_raw {
+            continue;
+        }
+        let candidate = dir.join(format!("{clip_raw}_{part_num:03}{alt_ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn canonical_r3d_start_part_on_disk(url: &str, part: &R3dSpannedPart) -> Option<u32> {
+    let path = local_path_for_r3d_url(url)?;
+    if is_standalone_isobmff_r3d_path(&path) {
+        return None;
+    }
+    let dir = path.parent()?;
+    let mut start = part.part_num;
+    while start > 1 {
+        if find_r3d_part_file(dir, &part.clip_raw, start - 1, &part.ext_raw)
+            .is_some_and(|p| !is_standalone_isobmff_r3d_path(&p))
+        {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start == 1
+        && find_r3d_part_file(dir, &part.clip_raw, 0, &part.ext_raw)
+            .is_some_and(|p| !is_standalone_isobmff_r3d_path(&p))
+    {
+        start = 0;
+    }
+    Some(start)
+}
+
+fn r3d_parts_bridged_on_disk(
+    prev_url: &str,
+    prev: &R3dSpannedPart,
+    curr: &R3dSpannedPart,
+) -> bool {
+    if curr.part_num <= prev.part_num + 1 {
+        return false;
+    }
+    let Some(path) = local_path_for_r3d_url(prev_url) else {
+        return false;
+    };
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    ((prev.part_num + 1)..curr.part_num).all(|mid| {
+        find_r3d_part_file(dir, &prev.clip_raw, mid, &prev.ext_raw)
+            .is_some_and(|p| !is_standalone_isobmff_r3d_path(&p))
+    })
+}
+
+// Collapse contiguous RED R3D spanned parts (`<clip>_001.R3D`, `_002.R3D`, ...)
+// in the same folder down to the lowest-numbered part of each contiguous run,
+// matching how MDK's R3D SDK plugin and `telemetry-parser` open spanned clips.
+// Original ordering of surviving URLs is preserved.
+fn collapse_r3d_spanned_parts_impl(urls: &[String]) -> Vec<String> {
+    if urls.len() <= 1 {
+        return urls.to_vec();
+    }
+
+    let mut groups: HashMap<(String, String), Vec<(usize, R3dSpannedPart)>> = HashMap::new();
+    for (idx, url) in urls.iter().enumerate() {
+        if let Some(part) = parse_r3d_spanned_part(url) {
+            groups
+                .entry((part.folder_key.clone(), part.clip_key.clone()))
+                .or_default()
+                .push((idx, part));
+        }
+    }
+
+    let mut dropped = vec![false; urls.len()];
+    for (_, members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+        let mut spanned: Vec<(usize, R3dSpannedPart)> = members
+            .into_iter()
+            .filter(|(idx, _)| {
+                !local_path_for_r3d_url(&urls[*idx])
+                    .is_some_and(|p| is_standalone_isobmff_r3d_path(&p))
+            })
+            .collect();
+        if spanned.len() < 2 {
+            continue;
+        }
+        spanned.sort_by_key(|(idx, part)| (part.part_num, *idx));
+
+        let mut prev_idx = spanned[0].0;
+        let mut prev_part = &spanned[0].1;
+        for (curr_idx, curr_part) in &spanned[1..] {
+            let same_run = curr_part.part_num == prev_part.part_num
+                || curr_part.part_num == prev_part.part_num + 1
+                || r3d_parts_bridged_on_disk(&urls[prev_idx], prev_part, curr_part);
+            if same_run {
+                dropped[*curr_idx] = true;
+            }
+            prev_idx = *curr_idx;
+            prev_part = curr_part;
+        }
+    }
+
+    urls.iter()
+        .enumerate()
+        .filter_map(|(idx, url)| (!dropped[idx]).then(|| url.clone()))
+        .collect()
+}
+
+// Fast filesystem-path twin of `collapse_r3d_spanned_parts_impl` used during
+// directory scanning so spanned R3D parts collapse before counting toward the
+// per-folder result cap.
+fn collapse_r3d_spanned_part_paths(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    if paths.len() <= 1 {
+        return paths.to_vec();
+    }
+
+    let mut groups: HashMap<(String, String), Vec<(usize, u32)>> = HashMap::new();
+    for (idx, path) in paths.iter().enumerate() {
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_ignored_system_file_name(filename) {
+            continue;
+        }
+        let Some((clip, part_num, _)) = parse_r3d_spanned_part_name(filename) else {
+            continue;
+        };
+        let parent = path.parent().unwrap_or(std::path::Path::new(""));
+        let parent_key = if cfg!(windows) {
+            parent.to_string_lossy().to_ascii_lowercase()
+        } else {
+            parent.to_string_lossy().to_string()
+        };
+        let clip_key = if cfg!(windows) {
+            clip.to_ascii_lowercase()
+        } else {
+            clip.to_string()
+        };
+        groups.entry((parent_key, clip_key)).or_default().push((idx, part_num));
+    }
+
+    let mut dropped = vec![false; paths.len()];
+    for (_, members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+        let mut spanned: Vec<(usize, u32)> = members
+            .into_iter()
+            .filter(|(idx, _)| !is_standalone_isobmff_r3d_path(&paths[*idx]))
+            .collect();
+        if spanned.len() < 2 {
+            continue;
+        }
+        spanned.sort_by_key(|(idx, part_num)| (*part_num, *idx));
+
+        let mut prev_part_num = spanned[0].1;
+        for &(curr_idx, curr_part_num) in &spanned[1..] {
+            if curr_part_num == prev_part_num || curr_part_num == prev_part_num + 1 {
+                dropped[curr_idx] = true;
+            }
+            prev_part_num = curr_part_num;
+        }
+    }
+
+    paths
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, path)| (!dropped[idx]).then(|| path.clone()))
+        .collect()
+}
+
+fn urls_match_same_video_or_r3d_clip(existing_url: &str, incoming_url: &str) -> bool {
+    let existing_normalized = filesystem::url_to_path(existing_url);
+    let incoming_normalized = filesystem::url_to_path(incoming_url);
+    if !existing_normalized.is_empty() && existing_normalized == incoming_normalized {
+        return true;
+    }
+    if existing_url == incoming_url {
+        return true;
+    }
+    let (Some(existing_part), Some(incoming_part)) = (
+        parse_r3d_spanned_part(existing_url),
+        parse_r3d_spanned_part(incoming_url),
+    ) else {
+        return false;
+    };
+    if existing_part.folder_key != incoming_part.folder_key
+        || existing_part.clip_key != incoming_part.clip_key
+    {
+        return false;
+    }
+    match (
+        canonical_r3d_start_part_on_disk(existing_url, &existing_part),
+        canonical_r3d_start_part_on_disk(incoming_url, &incoming_part),
+    ) {
+        (Some(existing_start), Some(incoming_start)) => existing_start == incoming_start,
+        _ => false,
+    }
 }
 
 fn stem_matches_default_suffix(filename: &str, default_suffix_lower: &str) -> bool {
@@ -33414,6 +33741,39 @@ mod tests {
     }
 
     #[test]
+    fn r3d_sequential_loader_tracks_waiting_job_id_across_duplicate_added_signals() {
+        let qml = include_str!("../ui/RenderQueue.qml");
+        let loader_idx = qml
+            .find("id: r3dSeqLoader")
+            .expect("R3D sequential loader exists");
+        let loader_end = loader_idx
+            + qml[loader_idx..]
+                .find("LoaderOverlay")
+                .expect("R3D sequential loader ends before LoaderOverlay");
+        let loader_body = &qml[loader_idx..loader_end];
+
+        assert!(
+            loader_body.contains("property real waitingJobId: 0"),
+            "r3dSeqLoader must declare waitingJobId"
+        );
+        assert!(
+            loader_body.contains("waitingJobId = job_id;"),
+            "r3dSeqLoader.loadNext must record the active job_id"
+        );
+        assert!(
+            loader_body.contains("if (waiting && waitingJobId > 0)"),
+            "r3dSeqLoader.startSequential must append rather than spawn a second chain while waiting"
+        );
+
+        let guard = "if (r3dSeqLoader.waiting && r3dSeqLoader.waitingJobId === job_id)";
+        assert_eq!(
+            qml.matches(guard).count(),
+            3,
+            "onAdded, onAdd_skipped, and onError must all verify waitingJobId === job_id before advancing r3dSeqLoader"
+        );
+    }
+
+    #[test]
     fn raw_proxy_input_deduplication_nev_uses_red_sequential_loader() {
         let qml = include_str!("../ui/RenderQueue.qml");
         let fn_idx = qml
@@ -35863,5 +36223,175 @@ mod tests {
         assert!(filtered.contains(&"file:///C:/gyro/C.jsonl".to_string()));
         assert!(!filtered.contains(&"file:///C:/gyro/D.jsonl".to_string()));
         assert!(!filtered.contains(&"file:///C:/misc/unpaired.jsonl".to_string()));
+    }
+
+    #[test]
+    fn r3d_spanned_parts_collapse_contiguous_runs_and_keep_gaps_and_copies() {
+        let urls = vec![
+            "file:///G:/reel/A006_C042_01010B.RDC/A006_C042_01010B_003.R3D".to_string(),
+            "file:///G:/reel/A006_C042_01010B.RDC/A006_C042_01010B_001.R3D".to_string(),
+            "file:///G:/reel/A006_C042_01010B.RDC/A006_C042_01010B_002.R3D".to_string(),
+            "file:///G:/reel/A006_C042_01010B.RDC/A006_C042_01010B_005.R3D".to_string(),
+            "file:///G:/reel/A006_C042_01010B.RDC/A006_C042_01010B_001 - Copy.R3D".to_string(),
+            "file:///G:/reel/B001.RDC/B001_000.R3D".to_string(),
+            "file:///G:/reel/B001.RDC/B001_001.R3D".to_string(),
+            "file:///G:/reel/B001.RDC/B001_002.R3D".to_string(),
+            "file:///G:/reel/other/A006_C042_01010B_001.R3D".to_string(),
+            "file:///G:/reel/nikon/DSC_4773.R3D".to_string(),
+            "file:///G:/reel/nikon/DSC_4774.R3D".to_string(),
+            "file:///G:/reel/regular.mp4".to_string(),
+        ];
+
+        let collapsed = collapse_r3d_spanned_parts_impl(&urls);
+        assert_eq!(
+            collapsed,
+            vec![
+                "file:///G:/reel/A006_C042_01010B.RDC/A006_C042_01010B_001.R3D".to_string(),
+                "file:///G:/reel/A006_C042_01010B.RDC/A006_C042_01010B_005.R3D".to_string(),
+                "file:///G:/reel/A006_C042_01010B.RDC/A006_C042_01010B_001 - Copy.R3D".to_string(),
+                "file:///G:/reel/B001.RDC/B001_000.R3D".to_string(),
+                "file:///G:/reel/other/A006_C042_01010B_001.R3D".to_string(),
+                "file:///G:/reel/nikon/DSC_4773.R3D".to_string(),
+                "file:///G:/reel/nikon/DSC_4774.R3D".to_string(),
+                "file:///G:/reel/regular.mp4".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn r3d_spanned_parts_folder_scan_collapses_rdc_clips_and_preserves_nikon_mp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let red2_hdr = b"\x00\x00\x00\x44RED2xxxx";
+        let ftyp_hdr = b"\x00\x00\x00\x18ftypmp42";
+
+        let rdc_c041 = dir.path().join("A006_C041_010149.RDC");
+        let rdc_c042 = dir.path().join("A006_C042_01010B.RDC");
+        let rdc_c043 = dir.path().join("A006_C043_0101G8.RDC");
+        let nikon_dir = dir.path().join("nikon_zr");
+        std::fs::create_dir_all(&rdc_c041).unwrap();
+        std::fs::create_dir_all(&rdc_c042).unwrap();
+        std::fs::create_dir_all(&rdc_c043).unwrap();
+        std::fs::create_dir_all(&nikon_dir).unwrap();
+
+        for i in 1..=7 {
+            std::fs::write(rdc_c041.join(format!("A006_C041_010149_{i:03}.R3D")), red2_hdr).unwrap();
+        }
+        for i in 1..=14 {
+            std::fs::write(rdc_c042.join(format!("A006_C042_01010B_{i:03}.R3D")), red2_hdr).unwrap();
+        }
+        for i in 1..=5 {
+            std::fs::write(rdc_c043.join(format!("A006_C043_0101G8_{i:03}.R3D")), red2_hdr).unwrap();
+        }
+        // Renamed Nikon ZR MP4-container .R3D clips must never be collapsed together.
+        std::fs::write(nikon_dir.join("shot_001.R3D"), ftyp_hdr).unwrap();
+        std::fs::write(nikon_dir.join("shot_002.R3D"), ftyp_hdr).unwrap();
+
+        let queue = RenderQueue::default();
+        let exts_json = serde_json::to_string(&default_exts()).unwrap();
+
+        // Single .RDC folder should return exactly 1 item (so main_drop routes to main preview).
+        let single_out = queue.list_video_files_in_folder(
+            filesystem::path_to_url(&rdc_c042.to_string_lossy()),
+            exts_json.clone(),
+        );
+        let single_items: Vec<serde_json::Value> = serde_json::from_str(&single_out.to_string()).unwrap();
+        let single_urls: Vec<String> = single_items
+            .iter()
+            .map(|v| v["url"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            single_urls,
+            vec![filesystem::path_to_url(
+                &rdc_c042.join("A006_C042_01010B_001.R3D").to_string_lossy()
+            )]
+        );
+
+        // Parent folder with 3 spanned RDC folders (26 parts total) + 2 Nikon MP4 R3Ds -> 5 clips.
+        let parent_out = queue.list_video_files_in_folder(
+            filesystem::path_to_url(&dir.path().to_string_lossy()),
+            exts_json,
+        );
+        let parent_items: Vec<serde_json::Value> = serde_json::from_str(&parent_out.to_string()).unwrap();
+        let parent_urls: Vec<String> = parent_items
+            .iter()
+            .map(|v| v["url"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            parent_urls,
+            vec![
+                filesystem::path_to_url(&rdc_c041.join("A006_C041_010149_001.R3D").to_string_lossy()),
+                filesystem::path_to_url(&rdc_c042.join("A006_C042_01010B_001.R3D").to_string_lossy()),
+                filesystem::path_to_url(&rdc_c043.join("A006_C043_0101G8_001.R3D").to_string_lossy()),
+                filesystem::path_to_url(&nikon_dir.join("shot_001.R3D").to_string_lossy()),
+                filesystem::path_to_url(&nikon_dir.join("shot_002.R3D").to_string_lossy()),
+            ]
+        );
+    }
+
+    #[test]
+    fn r3d_spanned_parts_disk_bridge_and_queue_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let red2_hdr = b"\x00\x00\x00\x44RED2xxxx";
+        let ftyp_hdr = b"\x00\x00\x00\x18ftypmp42";
+
+        let p1 = dir.path().join("A001_C001_001.R3D");
+        let p2 = dir.path().join("A001_C001_002.R3D");
+        let p3 = dir.path().join("A001_C001_003.R3D");
+        // Part 004 intentionally missing -> part 005 starts a separate run.
+        let p5 = dir.path().join("A001_C001_005.R3D");
+        let nk1 = dir.path().join("nk_001.R3D");
+        let nk2 = dir.path().join("nk_002.R3D");
+        for p in [&p1, &p2, &p3, &p5] {
+            std::fs::write(p, red2_hdr).unwrap();
+        }
+        std::fs::write(&nk1, ftyp_hdr).unwrap();
+        std::fs::write(&nk2, ftyp_hdr).unwrap();
+
+        let u1 = filesystem::path_to_url(&p1.to_string_lossy());
+        let u3 = filesystem::path_to_url(&p3.to_string_lossy());
+        let u5 = filesystem::path_to_url(&p5.to_string_lossy());
+        let unk1 = filesystem::path_to_url(&nk1.to_string_lossy());
+        let unk2 = filesystem::path_to_url(&nk2.to_string_lossy());
+
+        // Non-adjacent selection bridged by _002 on disk collapses to _001, while _005 stays separate.
+        assert_eq!(
+            collapse_r3d_spanned_parts_impl(&[u3.clone(), u1.clone(), u5.clone()]),
+            vec![u1.clone(), u5.clone()]
+        );
+
+        // Queue dedup recognizes parts of the same contiguous RED2 clip in either order.
+        assert!(urls_match_same_video_or_r3d_clip(&u1, &u3));
+        assert!(urls_match_same_video_or_r3d_clip(&u3, &u1));
+        assert!(!urls_match_same_video_or_r3d_clip(&u1, &u5));
+        assert!(!urls_match_same_video_or_r3d_clip(&unk1, &unk2));
+    }
+
+    #[test]
+    fn r3d_spanned_parts_qml_entry_points_wired() {
+        let video_area_qml = include_str!("../ui/VideoArea.qml");
+        let fn_idx = video_area_qml
+            .find("function loadMultipleFiles")
+            .expect("VideoArea.loadMultipleFiles exists");
+        let remaining = &video_area_qml[fn_idx..];
+        let next_fn_idx = remaining
+            .find("function askForOutputLocation")
+            .expect("loadMultipleFiles block end marker exists");
+        let body = &remaining[..next_fn_idx];
+        let r3d_idx = body
+            .find("render_queue.filter_r3d_spanned_parts(")
+            .expect("VideoArea.loadMultipleFiles must collapse spanned R3D parts");
+        let routing_idx = body
+            .find("if (urls.length == 1)")
+            .expect("VideoArea.loadMultipleFiles must keep single-item routing");
+        assert!(
+            r3d_idx < routing_idx,
+            "filter_r3d_spanned_parts must run before single-vs-queue routing"
+        );
+
+        let queue_qml = include_str!("../ui/RenderQueue.qml");
+        assert!(
+            queue_qml.contains("render_queue.filter_r3d_spanned_parts("),
+            "RenderQueue.qml must collapse spanned R3D parts"
+        );
     }
 }

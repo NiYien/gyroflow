@@ -938,6 +938,14 @@ Item {
         } catch (e) {
             console.log("filter_non_source_inputs failed:", e);
         }
+        try {
+            const filteredJson = render_queue.filter_r3d_spanned_parts(
+                JSON.stringify(urls.map(u => u.toString()))
+            );
+            urls = JSON.parse(filteredJson);
+        } catch (e) {
+            console.log("filter_r3d_spanned_parts failed:", e);
+        }
         if (urls.length == 1) {
             // Same ordering as the drop handler: device gyro files go to the render queue,
             // everything else keeps the motion-data / main-preview routing. This branch is

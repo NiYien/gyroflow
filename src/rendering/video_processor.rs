@@ -94,7 +94,7 @@ impl<'a> VideoProcessor<'a> {
             || filename.to_lowercase().ends_with(".r3d")
             || filename.to_lowercase().ends_with(".nev")
         {
-            let mut mdk = MDKProcessor::from_file(url, None, false);
+            let mut mdk = MDKProcessor::from_file(url, r3d_probe_decoder_options(url), false);
 
             let (tx, rx) = futures_intrusive::channel::shared::oneshot_channel();
 

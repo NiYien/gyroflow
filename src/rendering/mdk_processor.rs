@@ -25,6 +25,34 @@ use std::sync::atomic::Ordering::Relaxed;
 // touched by one thread at a time. Non-BRAW formats never take this lock.
 static BRAW_DECODE_LOCK: Mutex<()> = Mutex::new(());
 
+// RED RAW / Nikon NEV (driven here through MDK -> R3D SDK) is likewise unsafe
+// to initialize or decode concurrently across worker threads: overlapping
+// get_video_info / thumbnail / batch sessions spin up multiple GPU R3DDecoder
+// instances (each allocating host/GPU pools and worker threads) and can corrupt
+// the process heap without a minidump. Serialize every R3D/NEV MDKProcessor
+// session behind this process-wide lock.
+static R3D_DECODE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn is_r3d_url(url: &str) -> bool {
+    let lower = gyroflow_core::filesystem::get_filename(url).to_ascii_lowercase();
+    lower.ends_with(".r3d") || lower.ends_with(".nev")
+}
+
+/// Reduced-resolution decoder options for lightweight R3D/NEV probe and
+/// thumbnail reads. Avoids full-resolution 8K frame buffer allocation (~906 MB
+/// per reader) while preserving full source dimensions via MDKPlayer's
+/// `SourceVideoInfo` snapshot (native RED) and `correct_raw_source_size`
+/// (Nikon R3D/NEV).
+pub fn r3d_probe_decoder_options(url: &str) -> Option<Dictionary<'static>> {
+    if is_r3d_url(url) {
+        let mut opts = Dictionary::new();
+        opts.set("scale", "1/8");
+        Some(opts)
+    } else {
+        None
+    }
+}
+
 pub struct MDKProcessor {
     pub mdk: qml_video_rs::video_item::MDKVideoItem,
     format: ffmpeg_next::format::Pixel,
@@ -42,10 +70,11 @@ pub struct MDKProcessor {
                 + 'static,
         >,
     >,
-    // Held for the whole decode session when the source is a .braw file so the
-    // native Blackmagic RAW SDK is accessed by only one thread at a time; None
-    // for every other format. See BRAW_DECODE_LOCK above.
-    _braw_guard: Option<std::sync::MutexGuard<'static, ()>>,
+    // Held for the whole decode session when the source is a .braw or .r3d/.nev
+    // file so the native RAW SDK is accessed by only one thread at a time; None
+    // for every other format. Declared last so `mdk` is dropped (and its native
+    // decoder torn down) before releasing the lock.
+    _decode_guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 impl Drop for MDKProcessor {
     fn drop(&mut self) {
@@ -57,11 +86,12 @@ impl MDKProcessor {
     pub fn from_file(url: &str, decoder_options: Option<Dictionary>, gpu_edcoding: bool) -> Self {
         gyroflow_core::filesystem::start_accessing_url(url, false);
 
-        let mut mdk = qml_video_rs::video_item::MDKVideoItem::default();
         let mut custom_decoder = String::new(); // eg. BRAW:format=rgba64le
         let mut format = ffmpeg_next::format::Pixel::RGBA;
         let filename = gyroflow_core::filesystem::get_filename(url);
-        let is_braw = filename.to_ascii_lowercase().ends_with("braw");
+        let lower = filename.to_ascii_lowercase();
+        let is_braw = lower.ends_with("braw");
+        let is_r3d = lower.ends_with("r3d") || lower.ends_with("nev");
 
         let mut options: String = decoder_options
             .map(|x| x.into_iter().map(|x| format!("{}={}", x.0, x.1)).join(":"))
@@ -74,12 +104,24 @@ impl MDKProcessor {
             let gpu = if gpu_edcoding { "auto" } else { "no" }; // Disable GPU decoding for BRAW
             custom_decoder = format!("BRAW:gpu={}{}", gpu, options);
         }
-        if filename.to_ascii_lowercase().ends_with("r3d")
-            || filename.to_ascii_lowercase().ends_with("nev")
-        {
+        if is_r3d {
             format = ffmpeg_next::format::Pixel::BGRA;
             custom_decoder = format!("R3D:gpu=auto{}", options);
         }
+
+        // Take the global RAW SDK lock BEFORE constructing MDKVideoItem and
+        // calling setUrl, and hold it until this processor is dropped, so the
+        // whole create -> decode -> stop -> teardown session is serialized
+        // against any other session for the same SDK on another thread.
+        let decode_guard = if is_braw {
+            Some(BRAW_DECODE_LOCK.lock().unwrap_or_else(|p| p.into_inner()))
+        } else if is_r3d {
+            Some(R3D_DECODE_LOCK.lock().unwrap_or_else(|p| p.into_inner()))
+        } else {
+            None
+        };
+
+        let mut mdk = qml_video_rs::video_item::MDKVideoItem::default();
         if let Some(decoder) = crate::crm::decoder_for_url(url) {
             custom_decoder = decoder;
             crate::crm::configure_player(&mut mdk, url);
@@ -88,16 +130,6 @@ impl MDKProcessor {
             custom_decoder = decoder;
         }
         ::log::info!("Custom decoder: {custom_decoder}");
-
-        // Take the global BRAW lock BEFORE setUrl (which spins up the native
-        // Blackmagic RAW decoder) and hold it until this processor is dropped,
-        // so the whole create → decode → stop session is serialized against any
-        // other BRAW decode running on another thread.
-        let braw_guard = if is_braw {
-            Some(BRAW_DECODE_LOCK.lock().unwrap_or_else(|p| p.into_inner()))
-        } else {
-            None
-        };
 
         mdk.setUrl(
             QUrl::from(QString::from(url)),
@@ -109,7 +141,7 @@ impl MDKProcessor {
             format,
             custom_decoder,
             on_frame_callback: None,
-            _braw_guard: braw_guard,
+            _decode_guard: decode_guard,
         }
     }
     pub fn on_frame<F>(&mut self, cb: F)
@@ -241,6 +273,53 @@ unsafe extern "C" fn noop(_opaque: *mut std::os::raw::c_void, _data: *mut u8) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r3d_probe_decoder_options_sets_eighth_scale_for_r3d_and_nev_only() {
+        for url in [
+            "file:///G:/8K%20HK/A006_C042_01010B_001.R3D",
+            "file:///D:/clips/test.r3d",
+            "file:///D:/clips/ZR1_0260.NEV",
+            "file:///D:/clips/clip.nev",
+        ] {
+            assert!(is_r3d_url(url), "expected R3D/NEV url: {url}");
+            let opts = r3d_probe_decoder_options(url).expect("R3D/NEV probe options");
+            assert_eq!(opts.get("scale"), Some("1/8"));
+        }
+
+        for url in [
+            "file:///D:/clips/A001.braw",
+            "file:///D:/clips/C0001.MP4",
+            "file:///D:/clips/M001.CRM",
+        ] {
+            assert!(!is_r3d_url(url), "unexpected R3D/NEV url: {url}");
+            assert!(r3d_probe_decoder_options(url).is_none());
+        }
+    }
+
+    #[test]
+    fn r3d_decode_lock_serializes_concurrent_threads() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            handles.push(std::thread::spawn(move || {
+                let _guard = R3D_DECODE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     #[ignore = "requires native BRAW runtime, GYROFLOW_BRAW_TEST_FILE and GYROFLOW_BRAW_TEST_SIZE=width,height"]
