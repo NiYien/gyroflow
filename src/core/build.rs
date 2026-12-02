@@ -2,11 +2,14 @@
 // Copyright © 2023 Adrian <adrian.eddy at gmail>
 
 // NiYien lens-data integration:
-// On every cargo invocation, build.rs resolves the latest niyien-lens-data
-// release tag via the GitHub `releases/latest` redirect, compares it against
-// `resources/.lens_data_pin`, and refreshes `resources/camera_db/` and
-// `resources/lens_presets/` when the tag changes. Network failures fall back
-// to the cached pin so offline builds still work after the first online build.
+// By default, build.rs resolves the latest niyien-lens-data release tag via the
+// GitHub `releases/latest` redirect, compares it against `resources/.lens_data_pin`,
+// and refreshes `resources/camera_db/` and `resources/lens_presets/` when the tag
+// changes. Network failures fall back to the cached pin so offline builds still
+// work after the first online build.
+// When `NIYIEN_LENS_DATA_TAG`, `CARGO_NET_OFFLINE`, or
+// `NIYIEN_LENS_DATA_SKIP_LATEST` is enabled, build.rs skips the per-build GitHub
+// check and always-stale sentinel so incremental offline/dev builds stay cached.
 // The effective tag is injected into the binary as `BUILTIN_LENS_DATA_TAG`.
 
 use std::time::Duration;
@@ -20,14 +23,28 @@ enum TagSource {
     PinFallback,
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 fn main() {
     let project_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
 
-    // Force build.rs to rerun on every cargo invocation. The sentinel path is
-    // never created on disk; cargo treats a missing rerun-if-changed path as
-    // permanently stale, so the latest-tag check below executes every build.
-    println!("cargo:rerun-if-changed=resources/.lens_data_pin_check_sentinel");
     println!("cargo:rerun-if-env-changed=NIYIEN_LENS_DATA_TAG");
+    println!("cargo:rerun-if-env-changed=CARGO_NET_OFFLINE");
+    println!("cargo:rerun-if-env-changed=NIYIEN_LENS_DATA_SKIP_LATEST");
+
+    let has_explicit_tag = std::env::var("NIYIEN_LENS_DATA_TAG")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let offline = env_flag_enabled("CARGO_NET_OFFLINE");
+    let skip_latest_check =
+        has_explicit_tag || offline || env_flag_enabled("NIYIEN_LENS_DATA_SKIP_LATEST");
 
     // Synthetic cfg `neuflow_burn_enabled` gates all Burn-backed NeuFlow code
     // to Win+Mac targets even when the cargo feature is on. See change
@@ -57,7 +74,7 @@ fn main() {
     }
 
     // 2. NiYien lens-data snapshot (camera_db + lens_presets).
-    download_niyien_lens_snapshot(&project_dir);
+    download_niyien_lens_snapshot(&project_dir, skip_latest_check, offline);
 
     // 3. Generate the built-in preset lookup table from the snapshot on disk.
     generate_builtin_preset_table(&project_dir);
@@ -267,16 +284,19 @@ fn generate_builtin_preset_table(project_dir: &str) {
     }
     code.push_str("]\n");
 
-    if let Err(e) = std::fs::write(&out_path, code) {
-        panic!("Failed to write {out_path}: {e}");
+    let needs_write = std::fs::read_to_string(&out_path).ok().as_deref() != Some(code.as_str());
+    if needs_write {
+        if let Err(e) = std::fs::write(&out_path, code) {
+            panic!("Failed to write {out_path}: {e}");
+        }
     }
 }
 
-fn download_niyien_lens_snapshot(project_dir: &str) {
+fn download_niyien_lens_snapshot(project_dir: &str, skip_latest_check: bool, offline: bool) {
     let extract_base = format!("{project_dir}/../../resources");
     let pin_path = format!("{extract_base}/.lens_data_pin");
 
-    let (effective_tag, source) = match resolve_effective_tag(&pin_path) {
+    let (effective_tag, source) = match resolve_effective_tag(&pin_path, skip_latest_check, offline) {
         Ok(v) => v,
         Err(e) => panic!(
             "Failed to determine niyien-lens-data tag for build.\n\
@@ -295,6 +315,12 @@ fn download_niyien_lens_snapshot(project_dir: &str) {
     let cached_tag = read_pin_file(&pin_path);
     let lens_presets_dir = format!("{extract_base}/lens_presets");
     let camera_db_dir = format!("{extract_base}/camera_db");
+    println!("cargo:rerun-if-changed={pin_path}");
+    println!("cargo:rerun-if-changed={camera_db_dir}");
+    if !skip_latest_check {
+        // Force build.rs to rerun when online latest-tag tracking is active.
+        println!("cargo:rerun-if-changed=resources/.lens_data_pin_check_sentinel");
+    }
     let dirs_complete = std::path::Path::new(&lens_presets_dir).exists()
         && std::path::Path::new(&camera_db_dir).exists();
 
@@ -350,7 +376,11 @@ fn download_niyien_lens_snapshot(project_dir: &str) {
     println!("cargo:rustc-env=BUILTIN_LENS_DATA_TAG={effective_tag}");
 }
 
-fn resolve_effective_tag(pin_path: &str) -> Result<(String, TagSource), String> {
+fn resolve_effective_tag(
+    pin_path: &str,
+    skip_latest_check: bool,
+    offline: bool,
+) -> Result<(String, TagSource), String> {
     // 1. Explicit env override wins outright.
     if let Ok(tag) = std::env::var("NIYIEN_LENS_DATA_TAG") {
         let trimmed = tag.trim();
@@ -359,7 +389,19 @@ fn resolve_effective_tag(pin_path: &str) -> Result<(String, TagSource), String> 
         }
     }
 
-    // 2. Ask GitHub what the current latest tag is.
+    // 2. Skip network lookup when offline or explicitly requested if cached pin exists.
+    if skip_latest_check {
+        if let Some(tag) = read_pin_file(pin_path) {
+            return Ok((tag, TagSource::PinFallback));
+        }
+        if offline {
+            return Err(format!(
+                "CARGO_NET_OFFLINE is enabled and no cached tag exists in {pin_path}"
+            ));
+        }
+    }
+
+    // 3. Ask GitHub what the current latest tag is.
     match fetch_latest_tag_via_redirect() {
         Ok(tag) => return Ok((tag, TagSource::GithubLatest)),
         Err(e) => {
@@ -367,7 +409,7 @@ fn resolve_effective_tag(pin_path: &str) -> Result<(String, TagSource), String> 
         }
     }
 
-    // 3. Offline fallback: read the previously written pin.
+    // 4. Offline fallback: read the previously written pin.
     if let Some(tag) = read_pin_file(pin_path) {
         return Ok((tag, TagSource::PinFallback));
     }
