@@ -1200,6 +1200,20 @@ Coba codec keluaran lain (H.265/HEVC menangani lebih banyak kasus daripada H.264
         <source>Analysis failed. See the log for details.</source>
         <translation>Analisis gagal. Lihat log untuk detailnya.</translation>
     </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="821"/>
+        <source>Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Nonaktifkan koreksi rolling shutter (0 ms) untuk %1 video di antrean?
+Hanya berlaku untuk antrean saat ini dan kembali ke default setelah mengosongkan antrean atau memulai ulang.</translation>
+    </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="822"/>
+        <source>Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Atur waktu pembacaan rolling shutter ke %1 ms untuk %2 video di antrean?
+Hanya berlaku untuk antrean saat ini dan kembali ke default setelah mengosongkan antrean atau memulai ulang.</translation>
+    </message>
 </context>
 <context>
     <name>CalibrationTarget</name>

@@ -1190,6 +1190,20 @@ Try a different output codec (H.265/HEVC handles more cases than H.264/AVC), low
         <source>Analysis failed. See the log for details.</source>
         <translation>分析失敗，請查看日誌瞭解詳情。</translation>
     </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="821"/>
+        <source>Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>確定關閉佇列中 %1 個影片的捲簾快門校正（0 ms）嗎？
+此變更僅對目前佇列生效，清空佇列或重啟軟體後將恢復預設。</translation>
+    </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="822"/>
+        <source>Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>確定將佇列中 %2 個影片的捲簾快門時間修改為 %1 ms 嗎？
+此變更僅對目前佇列生效，清空佇列或重啟軟體後將恢復預設。</translation>
+    </message>
 </context>
 <context>
     <name>CalibrationTarget</name>

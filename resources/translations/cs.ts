@@ -1202,6 +1202,20 @@ Zkuste jiný výstupní kodek (H.265/HEVC zvládne více případů než H.264/A
         <source>Analysis failed. See the log for details.</source>
         <translation>Analýza selhala. Podrobnosti najdete v protokolu.</translation>
     </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="821"/>
+        <source>Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Vypnout korekci rolling shutteru (0 ms) pro %1 videí ve frontě?
+Platí jen pro aktuální frontu a po jejím vyčištění nebo restartu se vrátí na výchozí.</translation>
+    </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="822"/>
+        <source>Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Nastavit čas čtení rolling shutteru na %1 ms pro %2 videí ve frontě?
+Platí jen pro aktuální frontu a po jejím vyčištění nebo restartu se vrátí na výchozí.</translation>
+    </message>
 </context>
 <context>
     <name>CalibrationTarget</name>

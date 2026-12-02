@@ -1202,6 +1202,20 @@ Try a different output codec (H.265/HEVC handles more cases than H.264/AVC), low
         <source>Analysis failed. See the log for details.</source>
         <translation>Анализ завершился ошибкой. Подробности см. в журнале.</translation>
     </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="821"/>
+        <source>Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Отключить коррекцию роллинг-шаттера (0 мс) для %1 видео в очереди?
+Действует только для текущей очереди и сбрасывается после очистки очереди или перезапуска.</translation>
+    </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="822"/>
+        <source>Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Установить время считывания роллинг-шаттера %1 мс для %2 видео в очереди?
+Действует только для текущей очереди и сбрасывается после очистки очереди или перезапуска.</translation>
+    </message>
 </context>
 <context>
     <name>CalibrationTarget</name>

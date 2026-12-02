@@ -1200,6 +1200,20 @@ Prova un altro codec di output (H.265/HEVC copre più casi di H.264/AVC), riduci
         <source>Analysis failed. See the log for details.</source>
         <translation>Analisi non riuscita. Consulta il registro per i dettagli.</translation>
     </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="821"/>
+        <source>Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Disattivare la correzione rolling shutter (0 ms) per %1 video in coda?
+Si applica solo alla coda corrente e torna ai valori predefiniti dopo lo svuotamento o il riavvio.</translation>
+    </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="822"/>
+        <source>Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Impostare il tempo di lettura rolling shutter a %1 ms per %2 video in coda?
+Si applica solo alla coda corrente e torna ai valori predefiniti dopo lo svuotamento o il riavvio.</translation>
+    </message>
 </context>
 <context>
     <name>CalibrationTarget</name>

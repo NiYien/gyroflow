@@ -1201,6 +1201,20 @@ Try a different output codec (H.265/HEVC handles more cases than H.264/AVC), low
         <source>Analysis failed. See the log for details.</source>
         <translation>분석에 실패했습니다. 자세한 내용은 로그를 확인하세요.</translation>
     </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="821"/>
+        <source>Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>대기열의 동영상 %1개에 대해 롤링 셔터 보정을 끄시겠습니까(0 ms)?
+현재 대기열에만 적용되며, 대기열을 비우거나 앱을 다시 시작하면 기본값으로 돌아갑니다.</translation>
+    </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="822"/>
+        <source>Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>대기열의 동영상 %2개에 대해 롤링 셔터 리드아웃 시간을 %1 ms로 설정하시겠습니까?
+현재 대기열에만 적용되며, 대기열을 비우거나 앱을 다시 시작하면 기본값으로 돌아갑니다.</translation>
+    </message>
 </context>
 <context>
     <name>CalibrationTarget</name>

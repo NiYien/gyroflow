@@ -61,6 +61,8 @@ Column {
     property int _autoRotationDeg: 0
     property bool _metadataRotationApplied: false
     property bool _syncingBatchAutoRotate: false
+    property bool _syncingBatchShutter: false
+    property real _batchCommittedShutterMs: 0
     // Project readback guard: while loadGyroflow mirrors project values into
     // the controls, their change handlers must not push derived values back
     // to core — the Rust import already holds the authoritative (exact)
@@ -68,7 +70,17 @@ Column {
     property bool _importing: false;
 
     readonly property bool _batchActive: window.batchState && window.batchState.active
-    on_BatchActiveChanged: if (!root._batchActive) Qt.callLater(root.refreshSmoothingMethod);
+    on_BatchActiveChanged: {
+        if (!root._batchActive) {
+            root._syncingBatchShutter = true;
+            try {
+                shutterCb.checked = shutter.value > 0.0001;
+            } finally {
+                root._syncingBatchShutter = false;
+            }
+            Qt.callLater(root.refreshSmoothingMethod);
+        }
+    }
     readonly property var smoothingPanel: window.stab || null;
     onSmoothingPanelChanged: Qt.callLater(root.refreshSmoothingMethod);
 
@@ -217,10 +229,38 @@ Column {
             const importedTime = Math.abs(+stab.frame_readout_time || 0);
             const importedDirection = readoutDirectionToInt(stab.frame_readout_direction);
 
-            shutter.value = importedTime;
-            shutterCb.checked = importedTime > 0;
+            root._syncingBatchShutter = true;
+            try {
+                shutter.value = importedTime;
+                if (!root._batchActive) shutterCb.checked = importedTime > 0;
+            } finally {
+                root._syncingBatchShutter = false;
+            }
             controller.frame_readout_direction = importedDirection;
-            controller.frame_readout_time = shutterCb.checked ? importedTime : 0.0;
+            controller.frame_readout_time = importedTime > 0 ? importedTime : 0.0;
+        }
+    }
+
+    function syncBatchRollingShutter(ms: real): void {
+        const clean = Math.max(0.0, Number(ms) || 0.0);
+        root._syncingBatchShutter = true;
+        try {
+            root._batchCommittedShutterMs = clean;
+            batchShutterField.value = clean;
+            shutterCb.checked = clean > 0.0001;
+        } finally {
+            root._syncingBatchShutter = false;
+        }
+    }
+
+    function syncSingleShutterFromPreview(ms: real): void {
+        const clean = Math.max(0.0, Number(ms) || 0.0);
+        root._syncingBatchShutter = true;
+        try {
+            shutter.setValueFromBackend(clean);
+            if (!root._batchActive) shutterCb.checked = clean > 0.0001;
+        } finally {
+            root._syncingBatchShutter = false;
         }
     }
 
@@ -408,9 +448,36 @@ Column {
     // ── Rolling Shutter ──
     CheckBoxWithContent {
         id: shutterCb;
+        objectName: "simpleRollingShutterCb";
         text: qsTranslate("Stabilization", "Rolling shutter correction");
-        enabled: !root._batchActive; opacity: root._batchActive ? 0.4 : 1.0;
+        enabled: !root._batchActive || typeof render_queue === "undefined" || render_queue.status !== "active";
+        opacity: enabled ? 1.0 : 0.4;
         cb.onCheckedChanged: {
+            if (root._importing || root._syncingBatchShutter) return;
+            if (root._batchActive) {
+                if (!cb.checked) {
+                    if (root._batchCommittedShutterMs > 0.0001) {
+                        window.requestBatchRollingShutter(0.0, function() {
+                            root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                        });
+                    }
+                } else {
+                    const candidate = Math.max(0.0, Number(batchShutterField.value) || 0.0);
+                    if (candidate > 0.0001 && Math.abs(candidate - root._batchCommittedShutterMs) > 0.0001) {
+                        window.requestBatchRollingShutter(candidate, function() {
+                            root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                        });
+                    } else if (candidate <= 0.0001) {
+                        Qt.callLater(function() {
+                            if (batchShutterField && batchShutterField.visible) {
+                                batchShutterField.forceActiveFocus();
+                                batchShutterField.selectAll();
+                            }
+                        });
+                    }
+                }
+                return;
+            }
             controller.frame_readout_time = cb.checked ? shutter.value : 0.0;
         }
 
@@ -420,6 +487,8 @@ Column {
             width: parent.width;
             SliderWithField {
                 id: shutter;
+                objectName: "simpleShutterSlider";
+                visible: !root._batchActive;
                 defaultValue: 0;
                 from: 0.0;
                 to: 1000 / Math.max(1, window.videoArea.timeline.scaledFps);
@@ -427,8 +496,49 @@ Column {
                 unit: qsTr("ms");
                 precision: 2;
                 onValueChanged: {
+                    if (root._importing || root._syncingBatchShutter || root._batchActive) return;
                     controller.frame_readout_time = value;
                 }
+            }
+            NumberField {
+                id: batchShutterField;
+                objectName: "simpleBatchShutterField";
+                visible: root._batchActive;
+                live: false;
+                defaultValue: 0;
+                from: 0.0;
+                to: 1000.0;
+                width: parent.width;
+                unit: qsTr("ms");
+                precision: 2;
+                reset: () => {
+                    if (root._batchActive && root._batchCommittedShutterMs > 0.0001) {
+                        window.requestBatchRollingShutter(0.0, function() {
+                            root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                        });
+                    }
+                }
+                function commitBatchEdit(): void {
+                    if (root._importing || root._syncingBatchShutter || !root._batchActive) return;
+                    if (!acceptableInput) {
+                        root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                        return;
+                    }
+                    updateValue();
+                    const candidate = Math.max(0.0, Math.min(1000.0, Number(value) || 0.0));
+                    if (Math.abs(candidate - root._batchCommittedShutterMs) <= 0.0001) {
+                        if (candidate <= 0.0001 && shutterCb.checked) {
+                            root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                        }
+                        return;
+                    }
+                    window.requestBatchRollingShutter(candidate, function() {
+                        root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                    });
+                }
+                onEditingFinished: commitBatchEdit();
+                onActiveFocusChanged: if (!activeFocus && !acceptableInput) root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                Keys.onEscapePressed: root.syncBatchRollingShutter(root._batchCommittedShutterMs);
             }
         }
     }
@@ -524,14 +634,28 @@ Column {
                     }
                 }
                 if (Math.abs(+additional_data.frame_readout_time) > 0) {
-                    shutter.value = Math.abs(+additional_data.frame_readout_time);
-                    shutterCb.checked = true;
+                    const rt = Math.abs(+additional_data.frame_readout_time);
+                    root._syncingBatchShutter = true;
+                    try {
+                        shutter.value = rt;
+                        if (!root._batchActive) shutterCb.checked = true;
+                    } finally {
+                        root._syncingBatchShutter = false;
+                    }
+                    if (!root._batchActive) controller.frame_readout_time = rt;
                 }
             }
         }
         function onRolling_shutter_estimated(rolling_shutter: real): void {
-            shutter.value = Math.abs(rolling_shutter);
-            shutterCb.checked = Math.abs(rolling_shutter) > 0;
+            const rt = Math.abs(rolling_shutter);
+            root._syncingBatchShutter = true;
+            try {
+                shutter.value = rt;
+                if (!root._batchActive) shutterCb.checked = rt > 0;
+            } finally {
+                root._syncingBatchShutter = false;
+            }
+            if (!root._batchActive) controller.frame_readout_time = rt;
         }
     }
 }

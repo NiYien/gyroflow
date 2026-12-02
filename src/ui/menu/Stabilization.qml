@@ -30,8 +30,21 @@ MenuItem {
     readonly property bool _batchActive: window.batchState && window.batchState.active
     property bool _importing: false;
     property bool _controlsReady: false;
+    property bool _syncingBatchShutter: false;
+    property real _batchCommittedShutterMs: 0;
     property int smoothingMethodId: 4;
     readonly property string displayedMethod: root._batchActive ? window.batchState.smoothingMethod : smoothingAlgorithms[root.smoothingMethodId];
+
+    on_BatchActiveChanged: {
+        if (!root._batchActive) {
+            root._syncingBatchShutter = true;
+            try {
+                shutterCb.checked = shutter.value > 0.0001;
+            } finally {
+                root._syncingBatchShutter = false;
+            }
+        }
+    }
 
     function selectSmoothingMethod(methodId: int): void {
         if (root._batchActive) {
@@ -167,9 +180,42 @@ MenuItem {
     }
 
     function setFrameReadoutTime(v: real, direction: var): void {
-        shutter.value = Math.abs(v);
-        shutterCb.checked = Math.abs(v) > 0;
-        readoutDirection.set(direction);
+        const clean = Math.abs(v);
+        root._syncingBatchShutter = true;
+        try {
+            shutter.value = clean;
+            if (!root._batchActive) shutterCb.checked = clean > 0;
+            readoutDirection.set(direction);
+        } finally {
+            root._syncingBatchShutter = false;
+        }
+        if (!root._batchActive) {
+            controller.frame_readout_time = clean;
+            controller.frame_readout_direction = readoutDirection.getInt();
+        }
+    }
+
+    function syncBatchRollingShutter(ms: real): void {
+        const clean = Math.max(0.0, Number(ms) || 0.0);
+        root._syncingBatchShutter = true;
+        try {
+            root._batchCommittedShutterMs = clean;
+            batchShutterField.value = clean;
+            shutterCb.checked = clean > 0.0001;
+        } finally {
+            root._syncingBatchShutter = false;
+        }
+    }
+
+    function syncSingleShutterFromPreview(ms: real): void {
+        const clean = Math.max(0.0, Number(ms) || 0.0);
+        root._syncingBatchShutter = true;
+        try {
+            shutter.setValueFromBackend(clean);
+            if (!root._batchActive) shutterCb.checked = clean > 0.0001;
+        } finally {
+            root._syncingBatchShutter = false;
+        }
     }
 
     function setSmoothingParam(name: string, value: real): void {
@@ -820,16 +866,18 @@ MenuItem {
     }
 
     AdvancedSection {
-        enabled: !root._batchActive; opacity: root._batchActive ? 0.4 : 1.0;
+        objectName: "fullAdvancedSection";
         InfoMessageSmall {
             id: fovWarning;
             show: fov.value > 1.0 && croppingMode.currentIndex > 0;
             text: qsTr("FOV is greater than 1.0, you may see black borders");
+            enabled: !root._batchActive; opacity: root._batchActive ? 0.4 : 1.0;
         }
 
         Label {
             position: Label.LeftPosition;
             text: qsTr("FOV");
+            enabled: !root._batchActive; opacity: root._batchActive ? 0.4 : 1.0;
             SliderWithField {
                 id: fov;
                 from: 0.1;
@@ -844,8 +892,36 @@ MenuItem {
 
         CheckBoxWithContent {
             id: shutterCb;
+            objectName: "fullRollingShutterCb";
             text: qsTr("Rolling shutter correction");
+            enabled: !root._batchActive || typeof render_queue === "undefined" || render_queue.status !== "active";
+            opacity: enabled ? 1.0 : 0.4;
             cb.onCheckedChanged: {
+                if (root._importing || root._syncingBatchShutter) return;
+                if (root._batchActive) {
+                    if (!cb.checked) {
+                        if (root._batchCommittedShutterMs > 0.0001) {
+                            window.requestBatchRollingShutter(0.0, function() {
+                                root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                            });
+                        }
+                    } else {
+                        const candidate = Math.max(0.0, Number(batchShutterField.value) || 0.0);
+                        if (candidate > 0.0001 && Math.abs(candidate - root._batchCommittedShutterMs) > 0.0001) {
+                            window.requestBatchRollingShutter(candidate, function() {
+                                root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                            });
+                        } else if (candidate <= 0.0001) {
+                            Qt.callLater(function() {
+                                if (batchShutterField && batchShutterField.visible) {
+                                    batchShutterField.forceActiveFocus();
+                                    batchShutterField.selectAll();
+                                }
+                            });
+                        }
+                    }
+                    return;
+                }
                 controller.frame_readout_time = cb.checked? shutter.value : 0.0;
                 controller.frame_readout_direction = readoutDirection.getInt();
             }
@@ -854,6 +930,8 @@ MenuItem {
                 text: qsTr("Frame readout time");
                 SliderWithField {
                     id: shutter;
+                    objectName: "fullShutterSlider";
+                    visible: !root._batchActive;
                     defaultValue: 0;
                     from: 0.0;
                     to: 1000 / Math.max(1, window.videoArea.timeline.scaledFps);
@@ -861,19 +939,62 @@ MenuItem {
                     unit: qsTr("ms");
                     precision: 2;
                     onValueChanged: {
+                        if (root._importing || root._syncingBatchShutter || root._batchActive) return;
                         controller.frame_readout_time = value;
                         controller.frame_readout_direction = readoutDirection.getInt();
                     }
                 }
+                NumberField {
+                    id: batchShutterField;
+                    objectName: "fullBatchShutterField";
+                    visible: root._batchActive;
+                    live: false;
+                    defaultValue: 0;
+                    from: 0.0;
+                    to: 1000.0;
+                    width: parent.width;
+                    unit: qsTr("ms");
+                    precision: 2;
+                    reset: () => {
+                        if (root._batchActive && root._batchCommittedShutterMs > 0.0001) {
+                            window.requestBatchRollingShutter(0.0, function() {
+                                root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                            });
+                        }
+                    }
+                    function commitBatchEdit(): void {
+                        if (root._importing || root._syncingBatchShutter || !root._batchActive) return;
+                        if (!acceptableInput) {
+                            root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                            return;
+                        }
+                        updateValue();
+                        const candidate = Math.max(0.0, Math.min(1000.0, Number(value) || 0.0));
+                        if (Math.abs(candidate - root._batchCommittedShutterMs) <= 0.0001) {
+                            if (candidate <= 0.0001 && shutterCb.checked) {
+                                root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                            }
+                            return;
+                        }
+                        window.requestBatchRollingShutter(candidate, function() {
+                            root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                        });
+                    }
+                    onEditingFinished: commitBatchEdit();
+                    onActiveFocusChanged: if (!activeFocus && !acceptableInput) root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                    Keys.onEscapePressed: root.syncBatchRollingShutter(root._batchCommittedShutterMs);
+                }
                 ReadoutDirection {
                     id: readoutDirection;
-                    onDirectionChanged: controller.frame_readout_direction = readoutDirection.getInt();
+                    visible: !root._batchActive;
+                    onDirectionChanged: if (!root._importing && !root._syncingBatchShutter && !root._batchActive) controller.frame_readout_direction = readoutDirection.getInt();
                 }
             }
         }
 
         Label {
             text: qsTr("Video speed");
+            enabled: !root._batchActive; opacity: root._batchActive ? 0.4 : 1.0;
             SliderWithField {
                 id: videoSpeed;
                 from: 10;
@@ -959,6 +1080,7 @@ MenuItem {
             position: Label.LeftPosition;
             text: qsTr("Zooming method");
             visible: croppingMode.currentIndex == 1;
+            enabled: !root._batchActive; opacity: root._batchActive ? 0.4 : 1.0;
             ComboBox {
                 id: zoomingMethod;
                 model: ["Gaussian filter", "Envelope follower"];
@@ -1019,6 +1141,7 @@ MenuItem {
         }
         Label {
             text: qsTr("Additional 3D rotation");
+            enabled: !root._batchActive; opacity: root._batchActive ? 0.4 : 1.0;
             Column {
                 width: parent.width;
                 Label {
@@ -1065,6 +1188,7 @@ MenuItem {
             text: qsTr("Zoom limit iterations");
             tooltip: qsTr("More iterations = more accurate limit, but also slower to calculate.");
             position: Label.LeftPosition;
+            enabled: !root._batchActive; opacity: root._batchActive ? 0.4 : 1.0;
             SliderWithField {
                 id: maxZoomIterations;
                 value: 5;

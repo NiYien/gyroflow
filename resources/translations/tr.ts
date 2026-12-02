@@ -1198,6 +1198,20 @@ Farklı bir çıkış kodeki deneyin (H.265/HEVC, H.264/AVC&apos;den daha fazla 
         <source>Analysis failed. See the log for details.</source>
         <translation>Analiz başarısız oldu. Ayrıntılar için günlüğe bakın.</translation>
     </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="821"/>
+        <source>Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Sıradaki %1 video için rolling shutter düzeltmesi kapatılsın mı (0 ms)?
+Yalnızca geçerli sıra için geçerlidir; sıra temizlendiğinde veya yeniden başlatıldığında varsayılana döner.</translation>
+    </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="822"/>
+        <source>Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Sıradaki %2 video için rolling shutter okuma süresi %1 ms olarak ayarlansın mı?
+Yalnızca geçerli sıra için geçerlidir; sıra temizlendiğinde veya yeniden başlatıldığında varsayılana döner.</translation>
+    </message>
 </context>
 <context>
     <name>CalibrationTarget</name>

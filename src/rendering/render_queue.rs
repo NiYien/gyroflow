@@ -423,6 +423,10 @@ struct Job {
     // Independent of lens_index_override: changing the lens group later keeps it.
     // Persisted across .gyroflow save/load by mirroring into job.additional_data.
     focal_length_override: Option<f64>,
+    // Session-only rolling shutter readout time override (ms) set via batch
+    // queue editing. Never persisted to settings or additional_data; dropped
+    // when the job is removed, the queue is cleared, or the app restarts.
+    frame_readout_time_override: Option<f64>,
     // [T20] 保存 video_created_at，stab 释放后排序仍可用
     video_created_at: Option<i64>,
     // plugin-only-export-gate: source ffmpeg cannot decode (.r3d/.nev with no
@@ -1409,6 +1413,28 @@ fn update_project_data_batch_params(data: &mut serde_json::Value, params: &serde
         if let Some(lc) = params.get("lens_correction").and_then(|v| v.as_f64()) {
             stab.insert("lens_correction_amount".into(), serde_json::json!(lc));
         }
+        if let Some(rt) = params
+            .get("frame_readout_time")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            stab.insert("frame_readout_time".into(), serde_json::json!(rt.abs()));
+        }
+    }
+
+    if let Some(rt) = params
+        .get("frame_readout_time")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        if let Some(cal) = obj
+            .get_mut("calibration_data")
+            .and_then(|c| c.as_object_mut())
+        {
+            let ms = rt.abs();
+            cal.insert("frame_readout_time".into(), serde_json::json!(ms));
+            cal.insert("global_shutter".into(), serde_json::json!(ms == 0.0));
+        }
     }
 
     if let Some(video_info) = obj.get_mut("video_info").and_then(|v| v.as_object_mut()) {
@@ -1517,6 +1543,17 @@ fn deref_project_file_reference(project_data: &mut String) -> bool {
     }
 }
 
+fn apply_readout_time_override(stab: &StabilizationManager, readout_ms: f64) {
+    let ms = readout_ms.abs();
+    stab.set_frame_readout_time(ms);
+    {
+        let mut lens = stab.lens.write();
+        lens.frame_readout_time = Some(ms);
+        lens.global_shutter = ms == 0.0;
+    }
+    stab.invalidate_zooming();
+}
+
 fn apply_batch_params_to_stab(stab: &StabilizationManager, params: &serde_json::Value) {
     if let Some(smoothness) = params.get("smoothness").and_then(|v| v.as_f64()) {
         stab.set_smoothing_param("smoothness", smoothness);
@@ -1550,6 +1587,13 @@ fn apply_batch_params_to_stab(stab: &StabilizationManager, params: &serde_json::
     }
     if let Some(fps) = params.get("framerate").and_then(|v| v.as_f64()) {
         stab.override_video_fps(fps, true);
+    }
+    if let Some(rt) = params
+        .get("frame_readout_time")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        apply_readout_time_override(stab, rt);
     }
 }
 
@@ -5772,6 +5816,11 @@ impl RenderQueue {
             .get(&job_id)
             .map(|job| job.lens_apply_guard.clone())
             .unwrap_or_default();
+        let preserved_readout_override = self
+            .jobs
+            .get(&job_id)
+            .and_then(|job| job.frame_readout_time_override)
+            .filter(|&ms| (stab.params.read().frame_readout_time.abs() - ms).abs() < 1e-6);
         self.jobs.insert(
             job_id,
             Job {
@@ -5797,6 +5846,7 @@ impl RenderQueue {
                 lens_group_config_override: None,
                 lens_index_override: lens_index_override_at_load,
                 focal_length_override: focal_length_override_at_load,
+                frame_readout_time_override: preserved_readout_override,
                 lens_group_index,
                 video_created_at,
                 plugin_only: Self::is_plugin_only_source(&video_url),
@@ -7332,12 +7382,26 @@ impl RenderQueue {
                         .and_then(|gs| gs.get("detected_source"))
                         .and_then(|ds| ds.as_str())
                         .unwrap_or("");
+                    let frame_readout_time = job
+                        .frame_readout_time_override
+                        .or_else(|| {
+                            stab.get("frame_readout_time")
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite())
+                                .map(f64::abs)
+                        })
+                        .or_else(|| {
+                            job.stab
+                                .as_ref()
+                                .map(|s| s.params.read().frame_readout_time.abs())
+                        });
                     let result = serde_json::json!({
                         "smoothing_method": stab.get("method"),
                         "smoothness": smoothness,
                         "horizon_lock_amount": horizon_lock_amount,
                         "lens_correction": lens_correction,
                         "zoom_mode": zoom_mode,
+                        "frame_readout_time": frame_readout_time,
                         "framerate": framerate,
                         "source_fps": source_fps,
                         "fps_scale": fps_scale,
@@ -7363,9 +7427,17 @@ impl RenderQueue {
                 }
             }
 
+            let frame_readout_time = job
+                .frame_readout_time_override
+                .or_else(|| {
+                    job.stab
+                        .as_ref()
+                        .map(|s| s.params.read().frame_readout_time.abs())
+                });
             let result = serde_json::json!({
                 "smoothing_method": job.stab.as_ref().map(|stab| stab.smoothing.read().current().get_name()),
                 "auto_rotate": job.auto_rotate,
+                "frame_readout_time": frame_readout_time,
                 "source_fps": 0.0,
                 "framerate": 0.0,
                 "focal_length": metadata_focal_length,
@@ -7750,13 +7822,23 @@ impl RenderQueue {
             },
             None => None,
         };
+        let readout_override = match params.get("frame_readout_time") {
+            Some(val) => match val.as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+                Some(ms) => Some(ms.abs()),
+                None => return,
+            },
+            None => None,
+        };
         for &job_id in job_ids {
             let mut export_settings = None;
             if let Some(job) = self.jobs.get_mut(&job_id) {
-                if method.is_some() && (job.pending_reset_requeue
+                if (method.is_some() || readout_override.is_some()) && (job.pending_reset_requeue
                     || self.queue.borrow()[job.queue_index].status == JobStatus::Rendering
                     || job.stab.as_ref().is_some_and(|stab| stab.in_flight_count.load(SeqCst) > 0)) {
                     continue;
+                }
+                if let Some(ms) = readout_override {
+                    job.frame_readout_time_override = Some(ms);
                 }
                 let mut edits = params.clone();
                 if let Some(stab) = &job.stab {
@@ -13553,6 +13635,7 @@ impl RenderQueue {
             Vec<niyien_lens_presets::LensGroupConfig>,
             Option<usize>,
             Option<f64>,
+            Option<f64>,
         )> = self
             .jobs
             .iter()
@@ -13589,6 +13672,7 @@ impl RenderQueue {
                     effective_lens_group_configs(job, &global_configs),
                     job.lens_index_override,
                     job.focal_length_override,
+                    job.frame_readout_time_override,
                 ))
             })
             .collect();
@@ -13709,6 +13793,7 @@ impl RenderQueue {
                             effective_configs,
                             lens_index_override,
                             focal_length_override,
+                            frame_readout_time_override,
                         )| {
                             if is_full_reapply
                                 && !full_lens_reapply_epoch_is_current(
@@ -13928,6 +14013,9 @@ impl RenderQueue {
                                 updated_render_options.output_height,
                             );
                             sync_readout_params_from_lens(stab.as_ref());
+                            if let Some(ms) = frame_readout_time_override {
+                                apply_readout_time_override(stab.as_ref(), *ms);
+                            }
                             stab.invalidate_smoothing();
                             stab.invalidate_zooming();
                             let additional_data_str = prepare_project_additional_data(
@@ -13998,6 +14086,7 @@ impl RenderQueue {
             // lens build honors them the same way reapply does.
             lens_index_override: Option<usize>,
             focal_length_override: Option<f64>,
+            frame_readout_time_override: Option<f64>,
             stab: Arc<StabilizationManager>,
             lens_apply_guard: Arc<ParkingMutex<()>>,
         }
@@ -14055,6 +14144,7 @@ impl RenderQueue {
                 effective_lens_group_configs,
                 lens_index_override,
                 focal_length_override,
+                frame_readout_time_override,
                 lens_apply_guard,
             ) = match self.jobs.get(&job_id) {
                 Some(job) => match (&job.stab, self.gyro_files.get(gyro_files_idx)) {
@@ -14079,6 +14169,7 @@ impl RenderQueue {
                         effective_lens_group_configs(job, &global_lens_group_config),
                         job.lens_index_override,
                         job.focal_length_override,
+                        job.frame_readout_time_override,
                         job.lens_apply_guard.clone(),
                     ),
                     _ => continue,
@@ -14135,6 +14226,7 @@ impl RenderQueue {
                 effective_lens_group_configs,
                 lens_index_override,
                 focal_length_override,
+                frame_readout_time_override,
                 stab,
                 lens_apply_guard,
             });
@@ -15209,6 +15301,10 @@ impl RenderQueue {
                                 resolution,
                             );
                             sync_readout_params_from_lens(item.stab.as_ref());
+                        }
+
+                        if let Some(ms) = item.frame_readout_time_override {
+                            apply_readout_time_override(item.stab.as_ref(), ms);
                         }
 
                         item.stab.invalidate_smoothing();
@@ -21848,6 +21944,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: Some(0),
                 video_created_at: None,
                 plugin_only: false,
@@ -21918,6 +22015,7 @@ mod tests {
             lens_group_config_override,
             lens_index_override: None,
             focal_length_override: None,
+            frame_readout_time_override: None,
             lens_group_index,
             video_created_at: None,
             plugin_only: false,
@@ -22541,6 +22639,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: None,
                 video_created_at: None,
                 plugin_only: false,
@@ -22794,6 +22893,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: None,
                 video_created_at: None,
                 plugin_only: false,
@@ -27644,6 +27744,92 @@ mod tests {
     }
 
     #[test]
+    fn batch_rolling_shutter_updates_live_project_global_shutter_and_resets_on_clear() {
+        let mut queue = queue_with_eta_job(JobStatus::Queued);
+        let (stab, render_options) = {
+            let job = queue.jobs.get(&1).unwrap();
+            (job.stab.as_ref().unwrap().clone(), job.render_options.clone())
+        };
+        stab.set_frame_readout_time(3.7);
+        {
+            let mut lens = stab.lens.write();
+            lens.frame_readout_time = Some(3.7);
+            lens.global_shutter = false;
+        }
+        let project_data = RenderQueue::get_gyroflow_data_internal(&stab, "{}", &render_options)
+            .expect("project data export succeeds");
+        queue.jobs.get_mut(&1).unwrap().project_data = Some(project_data);
+
+        // Initial display params reflect the clip's default 3.7 ms readout.
+        let initial_display = serde_json::from_str::<serde_json::Value>(
+            &queue.get_job_display_params(1).to_string(),
+        )
+        .expect("initial display params parse");
+        assert_eq!(initial_display["frame_readout_time"].as_f64(), Some(3.7));
+        assert_eq!(queue.jobs[&1].frame_readout_time_override, None);
+
+        // Batch override to 0 ms (global shutter).
+        queue.batch_update_params_inner(&[1], &serde_json::json!({ "frame_readout_time": 0.0 }), false);
+        assert_eq!(queue.jobs[&1].frame_readout_time_override, Some(0.0));
+        assert_eq!(stab.params.read().frame_readout_time, 0.0);
+        assert_eq!(stab.lens.read().frame_readout_time, Some(0.0));
+        assert!(stab.lens.read().global_shutter);
+        let display_zero = serde_json::from_str::<serde_json::Value>(
+            &queue.get_job_display_params(1).to_string(),
+        )
+        .expect("zero display params parse");
+        assert_eq!(display_zero["frame_readout_time"].as_f64(), Some(0.0));
+        let saved_zero = serde_json::from_str::<serde_json::Value>(
+            queue.jobs[&1].project_data.as_deref().unwrap(),
+        )
+        .expect("saved project parses");
+        assert_eq!(saved_zero["stabilization"]["frame_readout_time"].as_f64(), Some(0.0));
+        assert_eq!(saved_zero["calibration_data"]["frame_readout_time"].as_f64(), Some(0.0));
+        assert_eq!(saved_zero["calibration_data"]["global_shutter"].as_bool(), Some(true));
+
+        // Batch override to a positive readout time clears global_shutter.
+        queue.batch_update_params_inner(&[1], &serde_json::json!({ "frame_readout_time": 8.25 }), false);
+        assert_eq!(queue.jobs[&1].frame_readout_time_override, Some(8.25));
+        assert_eq!(stab.params.read().frame_readout_time, 8.25);
+        assert!(!stab.lens.read().global_shutter);
+
+        // Unrelated batch edits must not touch frame_readout_time, and negative values are rejected.
+        queue.batch_update_params_inner(&[1], &serde_json::json!({ "smoothness": 0.6 }), false);
+        queue.batch_update_params_inner(&[1], &serde_json::json!({ "frame_readout_time": -4.0 }), false);
+        assert_eq!(queue.jobs[&1].frame_readout_time_override, Some(8.25));
+        assert_eq!(stab.params.read().frame_readout_time, 8.25);
+
+        // Disk rewrite updates stabilization + calibration_data while preserving offsets.
+        let dir = tempfile::tempdir().unwrap();
+        let gf_url = filesystem::path_to_url(&dir.path().join("helium.gyroflow").to_string_lossy());
+        let initial_disk = serde_json::json!({
+            "stabilization": { "frame_readout_time": 3.7 },
+            "calibration_data": { "frame_readout_time": 3.7, "global_shutter": false },
+            "offsets": { "1000": 12.5 }
+        });
+        filesystem::write(&gf_url, initial_disk.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            RenderQueue::rewrite_project_params_on_disk(
+                &gf_url,
+                &serde_json::json!({ "frame_readout_time": 0.0 })
+            ),
+            Ok(true)
+        );
+        let rewritten = serde_json::from_str::<serde_json::Value>(
+            &filesystem::read_to_string(&gf_url).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rewritten["stabilization"]["frame_readout_time"].as_f64(), Some(0.0));
+        assert_eq!(rewritten["calibration_data"]["frame_readout_time"].as_f64(), Some(0.0));
+        assert_eq!(rewritten["calibration_data"]["global_shutter"].as_bool(), Some(true));
+        assert_eq!(rewritten["offsets"]["1000"].as_f64(), Some(12.5));
+
+        // Clearing the queue drops all session overrides; no persistent override remains.
+        queue.clear();
+        assert!(queue.jobs.is_empty());
+    }
+
+    #[test]
     fn batch_smoothing_method_updates_selected_jobs_and_their_saved_projects() {
         let mut queue = queue_with_eta_job(JobStatus::Queued);
         let live = queue.jobs[&1].stab.as_ref().unwrap().clone();
@@ -27833,6 +28019,7 @@ mod tests {
                     lens_group_config_override: None,
                     lens_index_override: None,
                     focal_length_override: None,
+                    frame_readout_time_override: None,
                     lens_group_index: None,
                     video_created_at: None,
                     plugin_only: *plugin_only,
@@ -28637,6 +28824,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: None,
                 video_created_at: None,
                 plugin_only: false,
@@ -28772,6 +28960,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: None,
                 video_created_at: None,
                 plugin_only: false,
@@ -29341,6 +29530,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: None,
                 video_created_at: None,
                 plugin_only: false,
@@ -30087,6 +30277,7 @@ mod tests {
             }),
             lens_index_override: None,
             focal_length_override: None,
+            frame_readout_time_override: None,
             lens_group_index: None,
             video_created_at: None,
             plugin_only: false,
@@ -30207,6 +30398,7 @@ mod tests {
             optical_pass: false,
             lens_index_override: None,
             focal_length_override: None,
+            frame_readout_time_override: None,
         }
     }
 
@@ -30412,6 +30604,7 @@ mod tests {
                 optical_pass: false,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
             };
 
             let project_data = export_project_data_with_effective_job_lens_group(&job, true);
@@ -30467,6 +30660,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: None,
                 video_created_at: None,
                 plugin_only: false,
@@ -30739,6 +30933,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: None,
                 video_created_at: None,
                 plugin_only: false,
@@ -34469,6 +34664,7 @@ mod tests {
                 lens_group_config_override: None,
                 lens_index_override: None,
                 focal_length_override: None,
+                frame_readout_time_override: None,
                 lens_group_index: None,
                 video_created_at: None,
                 plugin_only: false,

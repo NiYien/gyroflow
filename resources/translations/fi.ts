@@ -1201,6 +1201,20 @@ Kokeile toista lähtökoodekkia (H.265/HEVC tukee useampia tapauksia kuin H.264/
         <source>Analysis failed. See the log for details.</source>
         <translation>Analyysi epäonnistui. Katso lisätiedot lokista.</translation>
     </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="821"/>
+        <source>Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Poistetaanko rolling shutter -korjaus (0 ms) käytöstä %1 jonossa olevalta videolta?
+Koskee vain nykyistä jonoa ja palautuu oletukseen jonon tyhjennyksen tai uudelleenkäynnistyksen jälkeen.</translation>
+    </message>
+    <message>
+        <location filename="../../src/ui/App.qml" line="822"/>
+        <source>Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?
+This only applies to the current queue and resets to default after clearing the queue or restarting.</source>
+        <translation>Asetetaanko rolling shutter -lukuaika arvoon %1 ms %2 jonossa olevalle videolle?
+Koskee vain nykyistä jonoa ja palautuu oletukseen jonon tyhjennyksen tai uudelleenkäynnistyksen jälkeen.</translation>
+    </message>
 </context>
 <context>
     <name>CalibrationTarget</name>

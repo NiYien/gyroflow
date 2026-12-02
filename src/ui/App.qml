@@ -570,6 +570,10 @@ Rectangle {
         property int zoomMode: 1;    // 0=none, 1=dynamic, 2=static
         property real lensCorrection: 1.0;     // 0.0-1.0
         property real framerate: 0;            // 0=don't override
+        // Session-only display state for batch rolling shutter; never persisted
+        // to settings and never pushed by scheduleApplyBatchParams.
+        property real rollingShutterMs: 0;
+        property bool hasRollingShutter: false;
 
         onSmoothnessChanged: window.scheduleApplyBatchParams("smoothness")
         onHorizonLockChanged: window.scheduleApplyBatchParams("horizon_lock_amount")
@@ -581,6 +585,7 @@ Rectangle {
     }
 
     property bool _batchApplySuppressed: false
+    property bool _batchShutterModalOpen: false
 
     Timer {
         id: batchApplyTimer;
@@ -609,6 +614,8 @@ Rectangle {
             loadBatchParams();
         } else {
             batchState.detectedSource = "";
+            batchState.rollingShutterMs = 0;
+            batchState.hasRollingShutter = false;
         }
     }
 
@@ -651,6 +658,8 @@ Rectangle {
             if (window.exportSettings && !window.exportSettings.isPreserveActive()) {
                 window.exportSettings.resetToSourceDefaults();
             }
+            batchState.rollingShutterMs = 0;
+            batchState.hasRollingShutter = false;
         }
         function onOutput_folder_required(intent: string, job_id: real): void {
             iosQueueOutputPolicy.resolveOutputFolder(function() {
@@ -688,6 +697,8 @@ Rectangle {
         }
         if (!primaryJobId) {
             batchState.detectedSource = "";
+            batchState.rollingShutterMs = 0;
+            batchState.hasRollingShutter = false;
             return;
         }
         _batchApplySuppressed = true;
@@ -713,6 +724,13 @@ Rectangle {
             batchState.framerate = (p.fps_scale !== undefined && p.fps_scale !== null)
                 ? (p.framerate || 0)
                 : 0;
+            if (typeof p.frame_readout_time === "number" && isFinite(p.frame_readout_time)) {
+                batchState.rollingShutterMs = Math.abs(p.frame_readout_time);
+                batchState.hasRollingShutter = true;
+            } else {
+                batchState.rollingShutterMs = 0;
+                batchState.hasRollingShutter = false;
+            }
             batchState.detectedSource = p.detected_source || "";
             syncBatchToStabPanel();
         } catch(e) {
@@ -762,6 +780,89 @@ Rectangle {
         loadBatchParams();
     }
 
+    function applyBatchRollingShutter(ids, targetMs) {
+        if (!videoArea.queue || render_queue.status === "active") return;
+        const jobIds = Array.isArray(ids) ? ids : batchParamJobIds();
+        if (jobIds.length === 0) return;
+        const ms = Math.max(0.0, Math.min(1000.0, Number(targetMs) || 0.0));
+        const editing = render_queue.editing_job_id;
+        const updatePreview = jobIds.includes(editing) && videoArea.vid.loaded && !videoArea.queueEditLoading;
+        const wasClean = updatePreview && videoArea.editingBaselineSnapshot
+            && videoArea.editingBaselineSnapshot === videoArea.currentEditingSnapshot();
+        render_queue.batch_update_params(JSON.stringify(jobIds), JSON.stringify({ frame_readout_time: ms }));
+        videoArea.queue.matchVersion++;
+        if (updatePreview) {
+            controller.frame_readout_time = ms;
+            if (window.stab && typeof window.stab.syncSingleShutterFromPreview === "function") {
+                window.stab.syncSingleShutterFromPreview(ms);
+            }
+            if (simpleStab && typeof simpleStab.syncSingleShutterFromPreview === "function") {
+                simpleStab.syncSingleShutterFromPreview(ms);
+            }
+            if (wasClean) videoArea.captureEditingBaseline();
+        }
+        loadBatchParams();
+    }
+
+    function requestBatchRollingShutter(targetMs, onRevert) {
+        if (_batchShutterModalOpen) return;
+        const revert = () => { if (onRevert) onRevert(); };
+        if (useMobileWorkspace || !videoArea.queue || render_queue.status === "active") {
+            revert();
+            return;
+        }
+        const ids = batchParamJobIds();
+        if (ids.length === 0) {
+            revert();
+            return;
+        }
+        const clampedMs = Math.max(0.0, Math.min(1000.0, Number(targetMs) || 0.0));
+        // Only prompt when editing multiple videos; a single target job applies directly.
+        if (ids.length === 1) {
+            applyBatchRollingShutter(ids, clampedMs);
+            return;
+        }
+        const msg = clampedMs <= 0.0001
+            ? qsTr("Disable rolling shutter correction (0 ms) for %1 video(s) in the queue?\nThis only applies to the current queue and resets to default after clearing the queue or restarting.").arg(ids.length)
+            : qsTr("Set rolling shutter readout time to %1 ms for %2 video(s) in the queue?\nThis only applies to the current queue and resets to default after clearing the queue or restarting.").arg(clampedMs.toFixed(2)).arg(ids.length);
+
+        _batchShutterModalOpen = true;
+        let settled = false;
+        const modal = messageBox(Modal.Warning, msg, [
+            {
+                text: qsTr("Apply"),
+                accent: true,
+                clicked: () => {
+                    if (settled) return;
+                    settled = true;
+                    _batchShutterModalOpen = false;
+                    applyBatchRollingShutter(ids, clampedMs);
+                }
+            },
+            {
+                text: qsTr("Cancel"),
+                clicked: () => {
+                    if (settled) return;
+                    settled = true;
+                    _batchShutterModalOpen = false;
+                    revert();
+                }
+            }
+        ]);
+        if (!modal) {
+            _batchShutterModalOpen = false;
+            revert();
+            return;
+        }
+        modal.onOpenedChanged.connect(() => {
+            if (!modal.opened && !settled) {
+                settled = true;
+                _batchShutterModalOpen = false;
+                revert();
+            }
+        });
+    }
+
     function applyBatchParams() {
         if (useMobileWorkspace) { flushMobileSettings(); return; }
         if (!videoArea.queue) return;
@@ -791,6 +892,9 @@ Rectangle {
             window.stab.croppingMode.currentIndex = batchState.zoomMode;
             window.stab.correctionAmount.value = batchState.lensCorrection;
             if (window.stab.batchFramerateField) window.stab.batchFramerateField.value = batchState.framerate;
+            if (batchState.active && typeof window.stab.syncBatchRollingShutter === "function") {
+                window.stab.syncBatchRollingShutter(batchState.rollingShutterMs);
+            }
         }
         // Simple mode: SimpleStabilization.qml
         if (simpleStab) {
@@ -803,6 +907,9 @@ Rectangle {
             simpleStab.croppingMode.currentIndex = batchState.zoomMode;
             simpleStab.lensCorrectionToggle.checked = batchState.lensCorrection >= 0.5;
             if (simpleStab.batchFramerateField) simpleStab.batchFramerateField.value = batchState.framerate;
+            if (batchState.active && typeof simpleStab.syncBatchRollingShutter === "function") {
+                simpleStab.syncBatchRollingShutter(batchState.rollingShutterMs);
+            }
         }
     }
 
