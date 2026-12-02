@@ -12,6 +12,8 @@ mod per_frame;
 mod output_dimensions_tests;
 #[cfg(test)]
 mod sony_braw_tests;
+#[cfg(test)]
+mod gyroflow_proto_e2e_tests;
 pub mod splines;
 pub mod optical_correction;
 pub mod optical_translation;
@@ -32,7 +34,9 @@ use std::collections::btree_map::Entry;
 use std::io::{Read, Seek};
 use std::iter::zip;
 use std::sync::{Arc, atomic::AtomicBool};
-use telemetry_parser::tags_impl::{GetWithType, GroupId, TagId, TimeQuaternion, TimeVector3};
+use telemetry_parser::tags_impl::{
+    GetWithType, GroupId, GroupedTagMap, TagId, TimeQuaternion, TimeVector3,
+};
 use telemetry_parser::{Input, InputOptions, TagFilter, util};
 
 use crate::camera_identifier::CameraIdentifier;
@@ -51,6 +55,33 @@ pub type TimeVec = BTreeMap<i64, Vector3<f64>>; // key is timestamp_us
 
 const SENSEFLOW_NIYIEN_INIT_QUAT_WINDOW_MS: f64 = 1200.0;
 const SENSEFLOW_NIYIEN_RAD2DEG: f32 = 57.295_78;
+
+fn sidecar_jsonl_cache_tag(native_path: &str) -> String {
+    let path = std::path::Path::new(native_path);
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return String::from("none");
+    };
+    let is_video = matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "mkv" | "mxf" | "crm" | "braw" | "r3d" | "nev" | "mts" | "m2ts" | "insv" | "360" | "webm"
+    );
+    if !is_video {
+        return String::from("none");
+    }
+    for sidecar_ext in ["jsonl", "JSONL"] {
+        let candidate = path.with_extension(sidecar_ext);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            return format!("{}:{}", mtime_nanos, meta.len());
+        }
+    }
+    String::from("none")
+}
 
 fn scale_sony_frame_readout_time(
     frame_readout_time: Option<f64>,
@@ -830,9 +861,10 @@ impl GyroSource {
         // (which can change camera_db model recognition) invalidates stale
         // telemetry cache entries for the same file on the next parse.
         let lens_pkg_version = crate::distribution::installed_package_version("lens");
+        let sidecar_tag = sidecar_jsonl_cache_tag(&native_path);
         let key = format!(
-            "{}|{}|{}|{options:?}|{size:?}|{fps}|{lens_pkg_version}",
-            native_path, mtime, filesize
+            "{}|{}|{}|{}|{options:?}|{size:?}|{fps}|{lens_pkg_version}",
+            native_path, mtime, filesize, sidecar_tag
         );
         log::info!(
             "[parse_telemetry] begin path='{}' filesize={} mtime={} header_only={} time_range_ms={:?} size={:?} fps={:.6}",
@@ -919,10 +951,14 @@ impl GyroSource {
 
         let camera_identifier =
             CameraIdentifier::from_telemetry_parser(&input, size.0, size.1, fps).ok();
-        let crm_proxy_scale = canon::cmt_proxy_scale(&input, size);
+        let is_gyroflow_proto = input.parser_name() == "GyroflowProtobuf";
+        let crm_proxy_scale = if is_gyroflow_proto { None } else { canon::cmt_proxy_scale(&input, size) };
         if let Some((pixel_scale, readout_scale)) = crm_proxy_scale {
             log::info!(target: "video.load", "Canon CMT proxy: size={size:?} pixel_scale={pixel_scale:.6} readout_canvas_scale={readout_scale:.6}");
         }
+        // How the video shows the frame the file states its pixel quantities in, for the clip's readout time
+        let mut video_mapping = None;
+        let mut frame_readout_direction_tag = None;
 
         let mut detected_source = input.camera_type();
         if let Some(m) = input.camera_model() {
@@ -1000,6 +1036,10 @@ impl GyroSource {
             for info in samples {
                 let timestamp_us = (info.timestamp_ms * 1000.0).round() as i64;
                 if let Some(ref tag_map) = info.tag_map {
+                    let frame_mapping = FrameMapping::of(tag_map, size);
+                    if let FrameMapping::Mapped { .. } = frame_mapping {
+                        video_mapping.get_or_insert(frame_mapping);
+                    }
                     if let Some(map) = tag_map.get(&GroupId::Quaternion) {
                         if let Some(arr) =
                             map.get_t(TagId::Data) as Option<&Vec<TimeQuaternion<f64>>>
@@ -1022,14 +1062,27 @@ impl GyroSource {
                         if input.camera_type() == "RED" {
                             lens_info.capture_area_size = Some((size.0 as f32, size.1 as f32));
                         }
+                        if let Some(v) = im.get_t(TagId::FrameReadoutDirection) as Option<&i32> {
+                            frame_readout_direction_tag = Some(*v);
+                        }
                         if let Some(v) = im.get_t(TagId::PixelPitch) as Option<&(u32, u32)> {
                             lens_info.pixel_pitch = Some(*v);
                         }
+                        // The sensor area the video shows: the frame's, unless the video is the file's other picture
+                        let capture_origin = (im.get_t(TagId::CaptureAreaOrigin) as Option<&(f32, f32)>).copied();
                         if let Some(v) = im.get_t(TagId::CaptureAreaSize) as Option<&(f32, f32)> {
-                            lens_info.capture_area_size = Some(*v);
-                        }
-                        if let Some(v) = im.get_t(TagId::CaptureAreaOrigin) as Option<&(f32, f32)> {
-                            lens_info.capture_area_origin = Some(*v);
+                            let (origin, area) = frame_mapping.capture_area(capture_origin.unwrap_or_default(), *v);
+                            lens_info.capture_area_size = Some(area);
+                            if capture_origin.is_some() {
+                                lens_info.capture_area_origin = Some(origin);
+                            }
+                            // The Gyroflow protobuf's readout time is that of the rows it shows (`gyroflow.proto`,
+                            // and the clip's readout time is turned into the video's rows' below), not the sensor's.
+                            if is_gyroflow_proto {
+                                lens_info.readout_span_rows = Some(area.1);
+                            }
+                        } else if let Some(v) = capture_origin {
+                            lens_info.capture_area_origin = Some(v);
                         }
                         if let Some(v) = im.get_t(TagId::SensorSizePixels) as Option<&(u32, u32)> {
                             lens_info.sensor_size_px = Some(*v);
@@ -1064,7 +1117,7 @@ impl GyroSource {
                             lens_profile = Some(serde_json::Value::String(v.clone()));
                         }
                         if let Some(v) = map.get_t(TagId::FocalLength) as Option<&f32> {
-                            if *v > 5.0 {
+                            if *v > 5.0 || is_gyroflow_proto {
                                 lens_positions.insert(timestamp_us, *v as f64);
                                 lens_info.focal_length = Some(*v);
                             }
@@ -1081,21 +1134,12 @@ impl GyroSource {
                         if let Some(v) = map.get_t(TagId::ZoomRingPosition) as Option<&f32> {
                             lens_info.zoom_ring_position = Some(*v);
                         }
-                        let (pfl_scale, pfl_valid) =
-                            match tag_map.get(&GroupId::Imager).and_then(|im| {
-                                im.get_t(TagId::Custom("ActiveAreaAspectRatio".into()))
-                                    as Option<&(u32, u32)>
-                            }) {
-                                Some(&(aw, ah)) if aw > 0 && ah > 0 && size.0 > 0 && size.1 > 0 => {
-                                    let aspect_matches = ((aw as f64 / ah as f64)
-                                        / (size.0 as f64 / size.1 as f64)
-                                        - 1.0)
-                                        .abs()
-                                        < 0.02;
-                                    (size.0 as f32 / aw as f32, aspect_matches)
-                                }
-                                _ => (crm_proxy_scale.map_or(1.0, |s| s.0 as f32), true),
-                            };
+                        // The frame's pixel quantities in the video's pixels (`FrameMapping`), preserving CMT proxy scaling on `AsIs`.
+                        let (pfl_scale, pfl_valid) = match frame_mapping {
+                            FrameMapping::AsIs => (crm_proxy_scale.map_or(1.0, |s| s.0 as f32), true),
+                            FrameMapping::Mapped { .. } => (frame_mapping.scale() as f32, true),
+                            FrameMapping::Unusable => (1.0, false),
+                        };
                         if !pfl_valid {
                             lens_info.pixel_focal_length = None;
                         }
@@ -1106,22 +1150,36 @@ impl GyroSource {
                             }
                         }
                         if let Some(v) = map.get_t(TagId::PixelFocalLength) as Option<&f32> {
-                            if pfl_valid && *v > 5.0 {
+                            if pfl_valid && (*v > 5.0 || is_gyroflow_proto) {
                                 lens_info.pixel_focal_length =
                                     Some((*v * pfl_scale, *v * pfl_scale));
                             }
                         }
                         if let Some(v) = map.get_t(TagId::PixelFocalLength) as Option<&Vec<f32>> {
                             match v.as_slice() {
-                                [fx] if pfl_valid && *fx > 5.0 => {
+                                [fx] if pfl_valid && (*fx > 5.0 || is_gyroflow_proto) => {
                                     lens_info.pixel_focal_length = Some((*fx * pfl_scale, *fx * pfl_scale))
                                 }
-                                [fx, fy, ..] if pfl_valid && *fx > 5.0 && *fy > 5.0 => {
+                                [fx, fy, ..] if pfl_valid && ((*fx > 5.0 && *fy > 5.0) || is_gyroflow_proto) => {
                                     lens_info.pixel_focal_length =
                                         Some((*fx * pfl_scale, *fy * pfl_scale))
                                 }
                                 _ => {
                                 }
+                            }
+                        }
+                        if let Some(v) = map.get_t(TagId::PrincipalPoint) as Option<&(f32, f32)> {
+                            lens_info.principal_point = Some(frame_mapping.point(*v));
+                        } else if pfl_valid && map.contains_key(&TagId::PixelFocalLength) {
+                            // Left out where it's the frame's centre, which isn't the video's when the video is the other picture
+                            if let Some(v) = frame_mapping.default_principal_point() {
+                                lens_info.principal_point = Some(v);
+                            }
+                        }
+                        // Per-frame distortion coefficients for gyroflow.proto GenericPolynomial
+                        if let Some(v) = map.get_t(TagId::DistortionCoefficients) as Option<&Vec<f64>> {
+                            if !v.is_empty() {
+                                lens_info.distortion_coefficients = v.clone();
                             }
                         }
                         if let Some(v) = map.get_t(TagId::Custom("unit_pixel_focal_length".into()))
@@ -1159,10 +1217,7 @@ impl GyroSource {
                         }
                     }
                     if lens_info.has_descriptive_data()
-                        || lens_info.pixel_focal_length.is_some()
-                        || (lens_info.pixel_pitch.is_some()
-                            && lens_info.capture_area_size.is_some()
-                            && lens_info.focal_length.is_some())
+                        || lens_info.has_projection_data()
                     {
                         lens_params.insert(timestamp_us, lens_info.clone());
                     }
@@ -1382,7 +1437,7 @@ impl GyroSource {
         let mut raw_imu =
             util::normalized_imu_interpolated(&input, Some("XYZ".into())).unwrap_or_default();
 
-        if input.camera_type() == "Sony" {
+        if input.camera_type() == "Sony" && !is_gyroflow_proto {
             if let Some(samples) = input.samples.as_ref() {
                 let calibrated = sony::calibrate_gyro_from_packets(&mut raw_imu, samples);
                 if calibrated > 0 {
@@ -1393,6 +1448,7 @@ impl GyroSource {
 
         // Sony: the metadata packets carry the gyro timing (offset and rate per frame), use it instead of a uniform spacing
         let sony_packet_timed = input.camera_type() == "Sony"
+            && !is_gyroflow_proto
             && input
                 .samples
                 .as_ref()
@@ -1403,6 +1459,7 @@ impl GyroSource {
         }
 
         if (input.camera_type() == "RED" || input.camera_type() == "RED RAW")
+            && !is_gyroflow_proto
             && options.project_version > 0
             && options.project_version < 4
         {
@@ -1474,21 +1531,9 @@ impl GyroSource {
             }
         }
 
-        let mut md = FileMetadata {
-            imu_orientation,
-            detected_source: Some(detected_source),
-            is_komodo,
-            // Placeholder; the real value is computed after parsing is final
-            // (after the Sony stab block, before the metadata cache write).
-            keep_video_gyro: false,
-            quaternions,
-            image_orientations,
-            gravity_vectors,
-            lens_positions,
-            lens_params,
-            raw_imu,
-            frame_readout_time: frame_readout_time.map(|v| v * crm_proxy_scale.map_or(1.0, |s| s.1)),
-            frame_readout_direction: if fr < 0.0 {
+        let frame_readout_direction = match frame_readout_direction_tag {
+            Some(v) => ReadoutDirection::from(v),
+            None => if fr < 0.0 {
                 if fr.abs() > 10000.0 {
                     ReadoutDirection::RightToLeft
                 } else {
@@ -1501,6 +1546,32 @@ impl GyroSource {
                     ReadoutDirection::TopToBottom
                 }
             },
+        };
+        // The Gyroflow protobuf's readout time is its frame's rows': a video showing more or fewer of them (the file's
+        // other picture) takes their time.
+        let frame_readout_time = match video_mapping {
+            Some(m) if is_gyroflow_proto => {
+                frame_readout_time.map(|x| x * m.readout_extent(frame_readout_direction))
+            }
+            _ => frame_readout_time,
+        };
+
+        let mut md = FileMetadata {
+            imu_orientation,
+            detected_source: Some(detected_source),
+            is_komodo,
+            is_gyroflow_proto,
+            // Placeholder; the real value is computed after parsing is final
+            // (after the Sony stab block, before the metadata cache write).
+            keep_video_gyro: false,
+            quaternions,
+            image_orientations,
+            gravity_vectors,
+            lens_positions,
+            lens_params,
+            raw_imu,
+            frame_readout_time: frame_readout_time.map(|v| v * crm_proxy_scale.map_or(1.0, |s| s.1)),
+            frame_readout_direction,
             frame_rate,
             record_frame_rate,
             lens_profile,
@@ -1594,13 +1665,14 @@ impl GyroSource {
         // assignment confirms the external-gyro workflow. Canon clips without
         // built-in motion keep the normal active-series behavior.
         let canon_defer_intrinsic_time_offsets = input.camera_type() == "Canon"
+            && !is_gyroflow_proto
             && (!md.raw_imu.is_empty() || !md.quaternions.is_empty());
         let mut is_temp = sony::ISTemp::default();
         // Sticky across all samples: one sentinel anywhere in the clip means the
         // mounted lens never reports its OSS compensation.
         let mut ois_sentinel = false;
         let mut mesh_cache = BTreeMap::new();
-        let is_red = input.camera_type() == "RED" || input.camera_type() == "RED RAW";
+        let is_red = !is_gyroflow_proto && (input.camera_type() == "RED" || input.camera_type() == "RED RAW");
         let legacy_red_offset = options.project_version > 0 && options.project_version < 4;
         let (mut red_has_frames, mut red_clip_exposure) = (false, None);
         if let Some(ref samples) = input.samples {
@@ -1618,8 +1690,16 @@ impl GyroSource {
             let mut mesh_frames = per_frame::PerFrame::new("Mesh correction");
             for (info, &frame) in samples.iter().zip(&sample_frames) {
                 if let Some(ref tag_map) = info.tag_map {
-                    // --------------------------------- Sony ---------------------------------
-                    if let Some((org_sample_rate, offset)) =
+                    // --------------------------------- Sony / Protobuf ---------------------------------
+                    if is_gyroflow_proto {
+                        if let Some(offset) = gyroflow_proto_time_offset(
+                            tag_map,
+                            &FrameMapping::of(tag_map, size),
+                            frame_readout_direction,
+                        ) {
+                            if let Some(frame) = frame { time_offsets.set(frame, offset); }
+                        }
+                    } else if let Some((org_sample_rate, offset)) =
                         sony::get_time_offset(&md, &input, tag_map, sample_rate, sony_packet_timed)
                     {
                         original_sample_rate = org_sample_rate;
@@ -1645,7 +1725,7 @@ impl GyroSource {
                         }
                     }
 
-                    // --------------------------------- Sony ---------------------------------
+                    // --------------------------------- Sony / Protobuf ---------------------------------
 
                     // --------------------------------- Sony ---------------------------------
 
@@ -1669,7 +1749,7 @@ impl GyroSource {
                     // --------------------------------- RED ---------------------------------
 
                     // --------------------------------- Canon ---------------------------------
-                    if input.camera_type() == "Canon" {
+                    if input.camera_type() == "Canon" && !is_gyroflow_proto {
                         if let Some(offset) =
                             canon::get_time_offset(&md, &input, tag_map, sample_rate, fps)
                         {
@@ -1685,7 +1765,7 @@ impl GyroSource {
 
                     // --------------------------------- Insta360 ---------------------------------
                     // Timing
-                    if input.camera_type() == "Insta360" {
+                    if input.camera_type() == "Insta360" && !is_gyroflow_proto {
                         telemetry_parser::try_block!({
                             use telemetry_parser::tags_impl::TimeScalar;
                             let exp = (tag_map.get(&GroupId::Exposure)?.get_t(TagId::Data)
@@ -1741,7 +1821,7 @@ impl GyroSource {
             deferred_offsets.report();
             md.per_frame_time_offsets = time_offsets.interpolate();
             md.canon_deferred_frame_time_offsets = deferred_offsets.interpolate();
-            if input.camera_type() == "Sony" {
+            if input.camera_type() == "Sony" && !is_gyroflow_proto {
                 md.lens_breathing = sony::breathing::compute(samples, &sample_frames);
             }
             if mesh_frames.values().any(|m| !m.is_empty()) {
@@ -1759,14 +1839,15 @@ impl GyroSource {
                     tables.iter().filter(|t| !t.refinement.is_empty()).count()
                 );
             }
-            if input.camera_type() == "Sony" {
+            if input.camera_type() == "Sony" || !is_temp.ibis.t.is_empty() || !is_temp.ois.t.is_empty() {
                 md.camera_stab_data =
                     sony::stab_calc_splines(&md, &is_temp, sample_rate, fps, size)
                         .unwrap_or_default();
-                if !sony_packet_timed { md.frame_readout_time = scale_sony_frame_readout_time(
-                    md.frame_readout_time,
+                if input.camera_type() == "Sony" && !is_gyroflow_proto && !sony_packet_timed {
+                    md.frame_readout_time = scale_sony_frame_readout_time(
+                        md.frame_readout_time,
                         original_sample_rate,
-                        sample_rate
+                        sample_rate,
                     );
                 }
             }
@@ -1779,8 +1860,8 @@ impl GyroSource {
         // consumer reading the splines later would see an empty clip.
         //
         // Canon's raw signal is retained but ignored because it produces false
-        // positives. Only Sony records compensation streams; remaining brands
-        // pass zeroed counts and never read camera_stab_data.
+        // positives. Native compensation streams exist for Sony and Gyroflow
+        // Protobuf; remaining brands pass zeroed counts and never read camera_stab_data.
         {
             let camera_type = input.camera_type();
             let stabilizer_on = md
@@ -1793,17 +1874,19 @@ impl GyroSource {
                 is_temp.ibis.x.len(),
                 is_temp.ois.x.len(),
                 ois_sentinel,
+                is_gyroflow_proto,
             );
             if verdict.blocks_processing() {
                 log::info!(
                     target: "gyro",
-                    "[stabilization_gate] blocked: verdict={} camera_type={} stabilizer_on={:?} ibis_points={} ois_points={} ois_sentinel={}",
+                    "[stabilization_gate] blocked: verdict={} camera_type={} stabilizer_on={:?} ibis_points={} ois_points={} ois_sentinel={} proto={}",
                     verdict.as_str(),
                     camera_type,
                     stabilizer_on,
                     is_temp.ibis.x.len(),
                     is_temp.ois.x.len(),
-                    ois_sentinel
+                    ois_sentinel,
+                    is_gyroflow_proto
                 );
             }
             if let serde_json::Value::Object(o) = &mut md.additional_data {
@@ -1822,8 +1905,8 @@ impl GyroSource {
         // before the metadata is cached. Stored on FileMetadata (not derived
         // lazily) because thin() strips raw_imu/quaternions downstream, which
         // would make a later has_motion() check read false. Covers RED Komodo
-        // (is_komodo), any Sony / Canon body that embedded gyro/quaternion
-        // samples, and a Blackmagic body recording .braw.
+        // (is_komodo), Gyroflow Protobuf, any Sony / Canon body that embedded
+        // gyro/quaternion samples, and a Blackmagic body recording .braw.
         //
         // The container check stays here rather than inside the predicate so the
         // predicate remains a pure function: it reads the already-known parse
@@ -1838,6 +1921,7 @@ impl GyroSource {
             &input.camera_type(),
             !md.raw_imu.is_empty() || !md.quaternions.is_empty(),
             is_braw_container,
+            is_gyroflow_proto,
         );
 
         // [lens_diag] Part A2 diagnostic — print everything that feeds
@@ -1884,7 +1968,7 @@ impl GyroSource {
         // unit_pixel_focal_length, frame_readout_time, etc.) is preserved.
         // RED-specific: keep this gated on `is_komodo`, NOT `keep_video_gyro` — a
         // Sony body with built-in gyro must never enter this IMU-clearing path.
-        if input.camera_type() == "RED" && !is_komodo {
+        if input.camera_type() == "RED" && !is_komodo && !is_gyroflow_proto {
             let dropped_imu = md.raw_imu.len();
             let dropped_quat = md.quaternions.len();
             let dropped_grav = md.gravity_vectors.as_ref().map(|v| v.len()).unwrap_or(0);
@@ -4234,5 +4318,311 @@ mod tests {
         gs.integrate();
 
         assert_eq!(gs.quaternions, baseline);
+    }
+}
+
+/// Offset of a frame's capture from its time in the video, by the `gyroflow.proto` contract: the frame's start on the
+/// camera clock (`FirstFrameTimestamp`, against the video time) to the middle of its exposure and readout. The middle
+/// of the rows the video shows, which is the frame's unless the video is the file's other picture (`FrameMapping`).
+fn gyroflow_proto_time_offset(
+    tag_map: &GroupedTagMap,
+    mapping: &FrameMapping,
+    direction: ReadoutDirection,
+) -> Option<f64> {
+    let imager = tag_map.get(&GroupId::Imager)?;
+    let first_frame_ts = *(imager.get_t(TagId::FirstFrameTimestamp) as Option<&f64>)?;
+    let exposure_time = *(imager.get_t(TagId::ExposureTime) as Option<&f64>).unwrap_or(&0.0);
+    let readout_time = *(imager.get_t(TagId::FrameReadoutTime) as Option<&f64>).unwrap_or(&0.0);
+
+    Some(first_frame_ts - exposure_time / 2.0 + readout_time * (0.5 + mapping.centre_shift(direction)))
+}
+
+/// How the video shows the frame a file states its per-frame pixel quantities in (the focal length and the principal
+/// point in pixels, and where that frame is on the sensor): frame pixel `p` is video pixel `(p + origin) * scale`, in
+/// corner coordinates. The video is the decoder's or the host's and the frame the file's, and they needn't agree: a
+/// proxy or a host's own resolution scales the frame, and the frames of some files have two pictures, a decoder showing
+/// either (a DNG's default crop, which Resolve applies and FFmpeg leaves out; the file names the other picture,
+/// `AlternativeFrameSize`, and where the frame is in it, `FrameOriginInAlternative`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FrameMapping {
+    /// The file doesn't say which frame its quantities are in, the video is that frame, or the video is none of the
+    /// file's pictures at their aspect ratio: the quantities are taken as they are, the video's.
+    AsIs,
+    Mapped {
+        scale: f64,
+        origin: (f64, f64),
+        /// The frame's size, and how much of it the video shows (from `-origin`), in frame pixels.
+        frame: (f64, f64),
+        shown: (f64, f64),
+        /// The file leaves the principal point out where it's the frame's centre (the Gyroflow protobuf).
+        centred_by_default: bool,
+    },
+    /// The video isn't the frame at its aspect ratio, and the quantities don't apply (Canon's recorded frame).
+    Unusable,
+}
+
+impl FrameMapping {
+    /// How far off its aspect ratio a scaled copy of a frame can be, from rounding the scaled size.
+    const ASPECT_TOLERANCE: f64 = 0.02;
+
+    fn of(tag_map: &GroupedTagMap, video: (usize, usize)) -> Self {
+        let (vw, vh) = (video.0 as f64, video.1 as f64);
+        if !(vw > 0.0 && vh > 0.0) {
+            return Self::AsIs;
+        }
+        let imager = tag_map.get(&GroupId::Imager);
+        let size_tag = |name: &'static str| {
+            imager
+                .and_then(|x| x.get_t(TagId::Custom(name.into())) as Option<&(u32, u32)>)
+                .filter(|x| x.0 > 0 && x.1 > 0)
+                .map(|x| (x.0 as f64, x.1 as f64))
+        };
+        let aspect_error = |(w, h): (f64, f64)| ((w / h) / (vw / vh) - 1.0).abs();
+        let mapped = |frame: (f64, f64), picture: (f64, f64), origin: (f64, f64), centred_by_default: bool| {
+            if picture == (vw, vh) && picture == frame {
+                return Self::AsIs;
+            }
+            let scale = vw / picture.0;
+            Self::Mapped {
+                scale,
+                origin,
+                frame,
+                shown: (vw / scale, vh / scale),
+                centred_by_default,
+            }
+        };
+        if let Some(frame) = size_tag("FrameSize") {
+            // The pictures the video can be: the frame, and the file's other one, with the frame's place in it.
+            let mut pictures = vec![(frame, (0.0, 0.0))];
+            let other_origin = imager
+                .and_then(|x| x.get_t(TagId::Custom("FrameOriginInAlternative".into())) as Option<&(f32, f32)>);
+            if let (Some(other), Some(origin)) = (size_tag("AlternativeFrameSize"), other_origin) {
+                pictures.push((other, (origin.0 as f64, origin.1 as f64)));
+            }
+            // The one the video is, else the one closest to its aspect ratio (the frame on a tie).
+            let exact = pictures.iter().find(|(picture, _)| *picture == (vw, vh));
+            let closest = pictures
+                .iter()
+                .min_by(|a, b| aspect_error(a.0).total_cmp(&aspect_error(b.0)))
+                .filter(|(picture, _)| aspect_error(*picture) < Self::ASPECT_TOLERANCE);
+            match exact.or(closest) {
+                Some(&(picture, origin)) => mapped(frame, picture, origin, true),
+                None => Self::AsIs,
+            }
+        } else if let Some(frame) = size_tag("ActiveAreaAspectRatio") {
+            // Canon's recorded frame: shown scaled, or not at all.
+            if aspect_error(frame) < Self::ASPECT_TOLERANCE {
+                mapped(frame, frame, (0.0, 0.0), false)
+            } else {
+                Self::Unusable
+            }
+        } else {
+            Self::AsIs
+        }
+    }
+
+    fn scale(&self) -> f64 {
+        if let Self::Mapped { scale, .. } = self {
+            *scale
+        } else {
+            1.0
+        }
+    }
+
+    /// A point of the frame, in the video.
+    fn point(&self, p: (f32, f32)) -> (f32, f32) {
+        match self {
+            Self::Mapped { scale, origin, .. } => (
+                ((p.0 as f64 + origin.0) * scale) as f32,
+                ((p.1 as f64 + origin.1) * scale) as f32,
+            ),
+            _ => p,
+        }
+    }
+
+    /// The principal point where the file leaves it out: the frame's centre.
+    fn default_principal_point(&self) -> Option<(f32, f32)> {
+        match self {
+            Self::Mapped {
+                frame,
+                centred_by_default: true,
+                ..
+            } => Some(self.point(((frame.0 / 2.0) as f32, (frame.1 / 2.0) as f32))),
+            _ => None,
+        }
+    }
+
+    /// The sensor area the video shows, from the frame's origin and size: as many sensor pixels per frame pixel, over
+    /// the frame pixels the video shows.
+    fn capture_area(&self, origin: (f32, f32), size: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+        match self {
+            Self::Mapped {
+                origin: o,
+                frame,
+                shown,
+                ..
+            } => {
+                let k = (size.0 as f64 / frame.0, size.1 as f64 / frame.1);
+                (
+                    (
+                        origin.0 - (o.0 * k.0) as f32,
+                        origin.1 - (o.1 * k.1) as f32,
+                    ),
+                    ((shown.0 * k.0) as f32, (shown.1 * k.1) as f32),
+                )
+            }
+            _ => (origin, size),
+        }
+    }
+
+    /// The video's extent along the readout over the frame's: the part of the frame's readout time the rows (or the
+    /// columns) the video shows take.
+    fn readout_extent(&self, direction: ReadoutDirection) -> f64 {
+        match self {
+            Self::Mapped { frame, shown, .. } => {
+                if direction.is_horizontal() {
+                    shown.0 / frame.0
+                } else {
+                    shown.1 / frame.1
+                }
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// How far the middle of what the video shows is from the frame's middle along the readout, in frame extents.
+    fn centre_shift(&self, direction: ReadoutDirection) -> f64 {
+        match self {
+            Self::Mapped {
+                origin,
+                frame,
+                shown,
+                ..
+            } => {
+                let shift = if direction.is_horizontal() {
+                    (shown.0 / 2.0 - origin.0 - frame.0 / 2.0) / frame.0
+                } else {
+                    (shown.1 / 2.0 - origin.1 - frame.1 / 2.0) / frame.1
+                };
+                if direction.is_inverted() {
+                    -shift
+                } else {
+                    shift
+                }
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_mapping_tests {
+    use super::*;
+    use telemetry_parser::tag;
+    use telemetry_parser::tags_impl::*;
+
+    fn tags(frame: (u32, u32), other: Option<((u32, u32), (f32, f32))>) -> GroupedTagMap {
+        let mut map = GroupedTagMap::new();
+        let options = InputOptions::default();
+        util::insert_tag(
+            &mut map,
+            tag!(parsed GroupId::Imager, TagId::Custom("FrameSize".into()), "", u32x2, |v| format!("{v:?}"), frame, vec![]),
+            &options,
+        );
+        if let Some((size, origin)) = other {
+            util::insert_tag(
+                &mut map,
+                tag!(parsed GroupId::Imager, TagId::Custom("AlternativeFrameSize".into()), "", u32x2, |v| format!("{v:?}"), size, vec![]),
+                &options,
+            );
+            util::insert_tag(
+                &mut map,
+                tag!(parsed GroupId::Imager, TagId::Custom("FrameOriginInAlternative".into()), "", f32x2, |v| format!("{v:?}"), origin, vec![]),
+                &options,
+            );
+        }
+        map
+    }
+
+    fn near(a: (f32, f32), b: (f64, f64)) -> bool {
+        (a.0 as f64 - b.0).abs() < 1e-3 && (a.1 as f64 - b.1).abs() < 1e-3
+    }
+
+    #[test]
+    fn a_dng_frame_maps_onto_whichever_picture_the_decoder_shows() {
+        // The default crop 3840x2160 at 8, 5 of the active area 3856x2170, on 1.556 sensor pixels a pixel
+        let dng = tags((3840, 2160), Some(((3856, 2170), (8.0, 5.0))));
+        let k = 6000.0 / 3856.0;
+        let (origin, size) = ((8.0 * k, 311.72 + 5.0 * k), (3840.0 * k, 2160.0 * k));
+
+        // Resolve shows the default crop: the frame itself
+        assert_eq!(FrameMapping::of(&dng, (3840, 2160)), FrameMapping::AsIs);
+
+        // FFmpeg shows the active area: the same pixels, the frame 8, 5 in, and the active area's sensor rows
+        let full = FrameMapping::of(&dng, (3856, 2170));
+        assert_eq!(full.scale(), 1.0);
+        assert!(near(full.point((1920.0, 1080.0)), (1928.0, 1085.0)));
+        assert!(near(full.default_principal_point().unwrap(), (1928.0, 1085.0)));
+        let (o, s) = full.capture_area(
+            (origin.0 as f32, origin.1 as f32),
+            (size.0 as f32, size.1 as f32),
+        );
+        assert!(
+            near(o, (0.0, 311.72)) && near(s, (6000.0, 2170.0 * k)),
+            "{o:?} {s:?}"
+        );
+        assert!((full.readout_extent(ReadoutDirection::TopToBottom) - 2170.0 / 2160.0).abs() < 1e-12);
+        assert!(
+            full.centre_shift(ReadoutDirection::TopToBottom).abs() < 1e-12,
+            "the crop is centred"
+        );
+
+        // Proxies of either: by their aspect ratio, the frame's on a tie
+        let proxy = FrameMapping::of(&dng, (1920, 1080));
+        assert_eq!(
+            (proxy.scale(), proxy.point((1920.0, 1080.0))),
+            (0.5, (960.0, 540.0))
+        );
+        assert_eq!(proxy.readout_extent(ReadoutDirection::TopToBottom), 1.0);
+        let half_full = FrameMapping::of(&dng, (1928, 1085));
+        assert!(near(half_full.point((1920.0, 1080.0)), (964.0, 542.5)));
+
+        // None of the pictures: as it is
+        assert_eq!(FrameMapping::of(&dng, (1080, 1920)), FrameMapping::AsIs);
+        assert_eq!(
+            FrameMapping::of(&GroupedTagMap::new(), (1920, 1080)),
+            FrameMapping::AsIs
+        );
+    }
+
+    #[test]
+    fn an_uneven_other_picture_moves_the_middle_of_the_readout() {
+        // An 80 row frame at the top of a 100 row picture: the video's middle row is 10 rows below the frame's
+        let mapping = FrameMapping::of(
+            &tags((100, 80), Some(((100, 100), (0.0, 0.0)))),
+            (100, 100),
+        );
+        assert!((mapping.readout_extent(ReadoutDirection::TopToBottom) - 1.25).abs() < 1e-12);
+        assert!((mapping.centre_shift(ReadoutDirection::TopToBottom) - 0.125).abs() < 1e-12);
+        assert!((mapping.centre_shift(ReadoutDirection::BottomToTop) + 0.125).abs() < 1e-12);
+        assert_eq!(mapping.centre_shift(ReadoutDirection::LeftToRight), 0.0);
+        assert_eq!(mapping.readout_extent(ReadoutDirection::LeftToRight), 1.0);
+    }
+
+    #[test]
+    fn canons_recorded_frame_scales_or_doesnt_apply() {
+        let mut canon = GroupedTagMap::new();
+        util::insert_tag(
+            &mut canon,
+            tag!(parsed GroupId::Imager, TagId::Custom("ActiveAreaAspectRatio".into()), "", u32x2, |v| format!("{v:?}"), (4096, 2160), vec![]),
+            &InputOptions::default(),
+        );
+        let half = FrameMapping::of(&canon, (2048, 1080));
+        assert_eq!((half.scale(), half.default_principal_point()), (0.5, None));
+        assert_eq!(FrameMapping::of(&canon, (4096, 2160)), FrameMapping::AsIs);
+        assert_eq!(
+            FrameMapping::of(&canon, (1920, 1080)),
+            FrameMapping::Unusable
+        );
     }
 }

@@ -21,6 +21,8 @@ MenuItem {
     property alias infoList: infoList;
     property alias maxSharpness: maxSharpness;
     property var calibrationInfo: ({});
+    // OpenCV's random sets of frames are what runs: its method, on a model OpenCV has (`LensCalibrator::calibrate`)
+    readonly property bool opencvSearch: calibMethod.currentIndex == 0 && calibModel.currentIndex != 2;
 
     property int videoWidth: 0;
     property int videoHeight: 0;
@@ -51,6 +53,12 @@ MenuItem {
             xStretch.valueChanged();
             yStretch.valueChanged();
         }
+    }
+    // Every file gets a new calibrator controller (`ui_tools.init_calibrator`), which starts from the defaults: give it
+    // the choices made here
+    function applyCalibrationChoice(): void {
+        controller.calibration_model = calibModel.currentIndex;
+        controller.calibration_method = calibMethod.currentIndex;
     }
     function resetMetadata(): void {
         calib.calibrationInfo = {
@@ -133,6 +141,8 @@ MenuItem {
         property alias calib_everyNthFrame: everyNthFrame.value;
         property alias calib_iterations: iterations.value;
         property alias calib_maxSharpness: maxSharpness.value;
+        property alias calib_method: calibMethod.currentIndex;
+        property alias calib_model: calibModel.currentIndex;
 
         Component.onCompleted: settings.init(sett);
         function propChanged() { settings.propChanged(sett); }
@@ -195,6 +205,8 @@ MenuItem {
     Label {
         position: Label.LeftPosition;
         text: qsTr("Max calibration points");
+        // Only OpenCV's search picks sets of frames; Gyroflow's fits them all
+        visible: calib.opencvSearch;
 
         NumberField {
             id: maxPoints;
@@ -266,6 +278,78 @@ MenuItem {
                 "onChange": function(value) { calib.calibrationInfo.calibrated_by = value; list.updateEntry("Calibrated by", value); settings.setValue("calibratedBy", value); }
             }
         });
+    }
+    Label {
+        position: Label.LeftPosition;
+        text: qsTr("Distortion model");
+        tooltip: qsTr("The distortion model the lens profile is fitted to. Switching it fits the patterns already found again, without analyzing the video again.");
+
+        LinkButton {
+            id: calibModel;
+            // `calibration::CalibrationModel` as i32
+            property var options: [QT_TRANSLATE_NOOP("Popup", "OpenCV fisheye"), QT_TRANSLATE_NOOP("Popup", "OpenCV standard"), QT_TRANSLATE_NOOP("Popup", "Generic polynomial")];
+            property var tooltips: ([
+                qsTr("Fisheye model (Kannala-Brandt). Right for action cameras, drones and any wide lens."),
+                qsTr("Pinhole with radial and tangential distortion. For rectilinear lenses with little distortion: it can't describe anything 90° or more from the center."),
+                qsTr("Fisheye model with both odd and even powers of the angle, for lenses the fisheye model doesn't fit well. Always calibrated with Gyroflow's method.")
+            ]);
+            property int currentIndex: 0;
+            text: qsTranslate("Popup", options[currentIndex]);
+            tooltip: tooltips[currentIndex];
+            leftPadding: 6 * dpiScale;
+            rightPadding: 6 * dpiScale;
+            onCurrentIndexChanged: controller.calibration_model = currentIndex;
+            Component.onCompleted: controller.calibration_model = currentIndex;
+            onClicked: if (modelPopup.visible) { modelPopup.close(); } else { modelPopup.open(); }
+            Popup {
+                id: modelPopup;
+                model: parent.options;
+                currentIndex: parent.currentIndex;
+                width: maxItemWidth + 10 * dpiScale;
+                y: parent.height;
+                itemHeight: 25 * dpiScale;
+                font.pixelSize: 11 * dpiScale;
+                onClicked: i => calibModel.currentIndex = i;
+            }
+        }
+    }
+
+    Label {
+        position: Label.LeftPosition;
+        text: qsTr("Calibration method");
+        tooltip: qsTr("Switching it fits the patterns already found again, without analyzing the video again.");
+
+        LinkButton {
+            id: calibMethod;
+            // `calibration::CalibrationMethod` as i32
+            property var options: [QT_TRANSLATE_NOOP("Popup", "OpenCV"), QT_TRANSLATE_NOOP("Popup", "Gyroflow")];
+            property var tooltips: ([
+                qsTr("OpenCV's own calibration of the model, on random sets of frames. Its fisheye calibration can't take a lens that sees more than 180°, and often fails close to it."),
+                qsTr("Gyroflow's own calibration, on all frames at once. With a fisheye model it also calibrates lenses that see more than 180°, and it leaves out frames that don't agree with the rest, like ones bent by the rolling shutter of a fast move.")
+            ]);
+            property int currentIndex: 0;
+            text: qsTranslate("Popup", options[currentIndex]);
+            tooltip: tooltips[currentIndex];
+            leftPadding: 6 * dpiScale;
+            rightPadding: 6 * dpiScale;
+            onCurrentIndexChanged: controller.calibration_method = currentIndex;
+            Component.onCompleted: controller.calibration_method = currentIndex;
+            onClicked: if (methodPopup.visible) { methodPopup.close(); } else { methodPopup.open(); }
+            Popup {
+                id: methodPopup;
+                model: parent.options;
+                currentIndex: parent.currentIndex;
+                width: maxItemWidth + 10 * dpiScale;
+                y: parent.height;
+                itemHeight: 25 * dpiScale;
+                font.pixelSize: 11 * dpiScale;
+                onClicked: i => calibMethod.currentIndex = i;
+            }
+        }
+    }
+    InfoMessageSmall {
+        show: calibMethod.currentIndex == 0 && calibModel.currentIndex == 2;
+        text: qsTr("OpenCV has no generic polynomial model, so it's calibrated with Gyroflow's method.");
     }
     CheckBoxWithContent {
         id: shutterCb;
@@ -484,6 +568,7 @@ MenuItem {
         Label {
             position: Label.LeftPosition;
             text: qsTr("Iterations");
+            visible: calib.opencvSearch;
 
             NumberField {
                 id: iterations;

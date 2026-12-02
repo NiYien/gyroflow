@@ -2462,6 +2462,46 @@ Do you want to submit your profile?</source>
         <source>ms</source>
         <translation>毫秒</translation>
     </message>
+    <message>
+        <source>Distortion model</source>
+        <translation>畸变模型</translation>
+    </message>
+    <message>
+        <source>The distortion model the lens profile is fitted to. Switching it fits the patterns already found again, without analyzing the video again.</source>
+        <translation>镜头配置文件所拟合的畸变模型。切换模型会对已检测到的图案重新拟合，无需重新分析视频。</translation>
+    </message>
+    <message>
+        <source>Fisheye model (Kannala-Brandt). Right for action cameras, drones and any wide lens.</source>
+        <translation>鱼眼模型 (Kannala-Brandt)。适用于运动相机、无人机以及各种广角镜头。</translation>
+    </message>
+    <message>
+        <source>Pinhole with radial and tangential distortion. For rectilinear lenses with little distortion: it can&apos;t describe anything 90° or more from the center.</source>
+        <translation>带径向和切向畸变的针孔模型。适用于畸变较小的直线投影镜头：无法描述距中心 90° 或更远的任何区域。</translation>
+    </message>
+    <message>
+        <source>Fisheye model with both odd and even powers of the angle, for lenses the fisheye model doesn&apos;t fit well. Always calibrated with Gyroflow&apos;s method.</source>
+        <translation>同时包含角度奇次幂和偶次幂的鱼眼模型，适用于普通鱼眼模型拟合不佳的镜头。始终使用 Gyroflow 的方法校准。</translation>
+    </message>
+    <message>
+        <source>Calibration method</source>
+        <translation>校准方法</translation>
+    </message>
+    <message>
+        <source>Switching it fits the patterns already found again, without analyzing the video again.</source>
+        <translation>切换方法会对已检测到的图案重新拟合，无需重新分析视频。</translation>
+    </message>
+    <message>
+        <source>OpenCV&apos;s own calibration of the model, on random sets of frames. Its fisheye calibration can&apos;t take a lens that sees more than 180°, and often fails close to it.</source>
+        <translation>OpenCV 自带的模型校准方法，基于随机选取的多组帧。其鱼眼校准无法处理视角超过 180° 的镜头，在接近 180° 时也经常失败。</translation>
+    </message>
+    <message>
+        <source>Gyroflow&apos;s own calibration, on all frames at once. With a fisheye model it also calibrates lenses that see more than 180°, and it leaves out frames that don&apos;t agree with the rest, like ones bent by the rolling shutter of a fast move.</source>
+        <translation>Gyroflow 自有的校准方法，一次性使用所有帧。配合鱼眼模型时，还能校准视角超过 180° 的镜头，并会剔除与其余帧不一致的帧，例如快速运动时被卷帘快门扭曲的帧。</translation>
+    </message>
+    <message>
+        <source>OpenCV has no generic polynomial model, so it&apos;s calibrated with Gyroflow&apos;s method.</source>
+        <translation>OpenCV 没有 Generic polynomial 模型，因此将使用 Gyroflow 的方法校准。</translation>
+    </message>
 </context>
 <context>
     <name>LensGroupConfig</name>
@@ -3782,6 +3822,26 @@ Reopen CapCut before using the effect.</source>
         <location filename="../../src/ui/RenderQueue.qml" line="3205"/>
         <source>Close Gyroflow</source>
         <translation>关闭 Gyroflow</translation>
+    </message>
+    <message>
+        <source>OpenCV fisheye</source>
+        <translation>OpenCV fisheye</translation>
+    </message>
+    <message>
+        <source>OpenCV standard</source>
+        <translation>OpenCV standard</translation>
+    </message>
+    <message>
+        <source>Generic polynomial</source>
+        <translation>Generic polynomial</translation>
+    </message>
+    <message>
+        <source>OpenCV</source>
+        <translation>OpenCV</translation>
+    </message>
+    <message>
+        <source>Gyroflow</source>
+        <translation>Gyroflow</translation>
     </message>
 </context>
 <context>

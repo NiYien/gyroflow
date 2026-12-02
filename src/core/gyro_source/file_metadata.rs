@@ -45,7 +45,7 @@ mod sony_project_compat_tests {
         assert!(md.legacy_mesh_correction.is_empty());
         assert!(md.mesh_correction.has_focal_plane(0));
         assert!(!md.mesh_correction.has_mesh(0));
-        let packed = md.mesh_correction.kernel_buffer(0);
+        let packed = md.mesh_correction.kernel_buffer(0, true);
         assert_eq!(&packed[5..9], &[100.0, 200.0, 3840.0, 2160.0]);
         assert_eq!(packed[9], 8.0);
         assert_eq!(packed.last(), Some(&0.0));
@@ -70,6 +70,11 @@ pub struct LensParams {
     pub iris_fstop: Option<f32>,         // f-number
     pub iris_tstop: Option<f32>,         // T-number
     pub zoom_ring_position: Option<f32>, // percent of the zoom ring travel
+    /// Sensor rows the clip's frame readout time spans, when not the sensor's whole height (`sensor_size_px`, which Sony
+    /// and Android report the readout time for): the Gyroflow protobuf's readout time is the picture's, the capture area
+    /// it shows (`gyroflow.proto`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readout_span_rows: Option<f32>,
 }
 impl LensParams {
     /// Whether the imager geometry is complete enough to be used for the stabilization
@@ -89,7 +94,13 @@ impl LensParams {
             || !self.distortion_coefficients.is_empty()
     }
     pub fn has_readout_scale(&self) -> bool {
-        self.capture_area_size.is_some() && self.sensor_size_px.is_some()
+        self.capture_area_size.is_some()
+            && (self.readout_span_rows.is_some() || self.sensor_size_px.is_some())
+    }
+    /// The part of the clip's readout time the capture area's rows take.
+    pub fn readout_scale(&self) -> Option<f64> {
+        let span = self.readout_span_rows.or(self.sensor_size_px.map(|x| x.1 as f32))?;
+        (span > 0.0).then(|| self.capture_area_size.map(|x| x.1 as f64 / span as f64)).flatten()
     }
 }
 
@@ -154,6 +165,8 @@ pub struct FileMetadata {
     /// Used by external IMU arbitration: a Komodo main video keeps its own gyro
     /// and rejects subsequent external IMU loads (see lib.rs::load_gyro_data).
     pub is_komodo: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_gyroflow_proto: bool,
     /// True when the video's own built-in gyro is the trusted motion source and
     /// must be kept instead of being overwritten by an external IMU: RED Komodo
     /// (see `is_komodo`) or a Sony body that embedded gyro/quaternion samples.
@@ -231,6 +244,7 @@ impl FileMetadata {
             image_orientations: Default::default(),
             detected_source: self.detected_source.clone(),
             is_komodo: self.is_komodo,
+            is_gyroflow_proto: self.is_gyroflow_proto,
             keep_video_gyro: self.keep_video_gyro,
             frame_readout_time: self.frame_readout_time.clone(),
             frame_readout_direction: self.frame_readout_direction.clone(),
@@ -263,8 +277,11 @@ impl FileMetadata {
         !self.raw_imu.is_empty() || !self.quaternions.is_empty()
     }
     pub(crate) fn has_camera_view_compensation(&self) -> bool {
-        self.detected_source.as_deref()
-            .is_some_and(|source| source == "Sony" || source.starts_with("Sony "))
+        let is_sony = self
+            .detected_source
+            .as_deref()
+            .is_some_and(|source| source == "Sony" || source.starts_with("Sony "));
+        (is_sony || self.is_gyroflow_proto)
             && (!self.camera_stab_data.is_empty() || self.has_mesh_correction())
     }
     /// Number of `lens_params` samples that feed the projection. The map also holds entries with
@@ -538,14 +555,22 @@ impl MeshCorrections {
         }
     }
 
+    /// The frame's correction, `None` when it has none; with `with_mesh` false the focal plane table alone
+    /// (`DistortionModel::uses_camera_mesh`), and `None` when that's all the frame has.
+    fn correction(&self, frame: usize, with_mesh: bool) -> Option<(&MeshFrame, Option<&MeshTable>)> {
+        let f = self.frame(frame)?;
+        let table = if with_mesh { self.table_of(f) } else { None };
+        (table.is_some() || f.has_focal_plane()).then_some((f, table))
+    }
+
     /// The kernels' buffer of a frame: `[inverse mesh][focal plane table][forward mesh]`, the forward mesh reduced to a
     /// single zero when the table doesn't need refining. The kernels probe that slot, and the GPU buffers keep stale
-    /// data past what was uploaded, so it's always there. Empty when the frame has no correction
-    pub fn kernel_buffer(&self, frame: usize) -> Vec<f32> {
-        let Some(f) = self.frame(frame) else {
+    /// data past what was uploaded, so it's always there. Empty when the frame has no correction. With `with_mesh`
+    /// false the mesh blocks are bare headers, the focal plane table alone applies (`DistortionModel::uses_camera_mesh`).
+    pub fn kernel_buffer(&self, frame: usize, with_mesh: bool) -> Vec<f32> {
+        let Some((f, table)) = self.correction(frame, with_mesh) else {
             return Vec::new();
         };
-        let table = self.table_of(f);
         let inverse: &[f32] = table.map_or(&[], |t| t.inverse.as_slice());
         let refinement: &[f32] = table.map_or(&[], |t| t.refinement.as_slice());
         let mut buf = Vec::with_capacity(
@@ -561,10 +586,11 @@ impl MeshCorrections {
         buf
     }
     /// The camera's mesh of a frame with the frame's geometry in its header, followed by the focal plane table: what
-    /// `undistort_points` applies. `None` when the frame has no correction
-    pub fn forward_mesh(&self, frame: usize) -> Option<Vec<f64>> {
-        let f = self.frame(frame)?;
-        let forward: &[f64] = self.table_of(f).map_or(&[], |t| t.forward.as_slice());
+    /// `undistort_points` applies. `None` when the frame has no correction. With `with_mesh` false the mesh block is a
+    /// bare header, as in `kernel_buffer`.
+    pub fn forward_mesh(&self, frame: usize, with_mesh: bool) -> Option<Vec<f64>> {
+        let (f, table) = self.correction(frame, with_mesh)?;
+        let forward: &[f64] = table.map_or(&[], |t| t.forward.as_slice());
         let mut buf =
             Vec::with_capacity(forward.len().max(MESH_HEADER) + f.focal_plane.len().max(4));
         Self::push_block(&mut buf, forward, f, |v| v);
@@ -788,9 +814,11 @@ pub(crate) fn compute_keep_video_gyro(
     camera_type: &str,
     has_gyro_samples: bool,
     is_braw_container: bool,
+    is_gyroflow_proto: bool,
 ) -> bool {
     is_komodo
-        || ((camera_type == "Sony" || camera_type == "Canon") && has_gyro_samples)
+        || ((camera_type == "Sony" || camera_type == "Canon" || is_gyroflow_proto)
+            && has_gyro_samples)
         || (camera_type.starts_with("Blackmagic") && has_gyro_samples && is_braw_container)
 }
 
@@ -863,9 +891,19 @@ pub(crate) fn classify_in_camera_stabilization(
     ibis_points: usize,
     ois_points: usize,
     ois_sentinel: bool,
+    is_gyroflow_proto: bool,
 ) -> StabilizationVerdict {
     if stabilizer_on != Some(true) {
         return StabilizationVerdict::NotStabilized;
+    }
+    if is_gyroflow_proto {
+        if ois_sentinel {
+            return StabilizationVerdict::UnsupportedLens;
+        }
+        if ibis_points > 0 || ois_points > 0 {
+            return StabilizationVerdict::CompensationAvailable;
+        }
+        return StabilizationVerdict::NoCompensation;
     }
     if camera_type == "Canon" {
         return StabilizationVerdict::IgnoredUntrustedSignal;
@@ -983,7 +1021,7 @@ mod tests {
         // counts are passed deliberately: reaching NotStabilized proves the
         // flag is consulted first and nothing downstream is read.
         assert_eq!(
-            classify_in_camera_stabilization(Some(false), "Sony", 720, 720, true),
+            classify_in_camera_stabilization(Some(false), "Sony", 720, 720, true, false),
             StabilizationVerdict::NotStabilized
         );
         assert!(!StabilizationVerdict::NotStabilized.blocks_processing());
@@ -993,7 +1031,7 @@ mod tests {
     fn stabilization_flag_absent_is_not_stabilized() {
         // GoPro / Blackmagic never emit TagId::ImageStabilizer.
         assert_eq!(
-            classify_in_camera_stabilization(None, "GoPro", 0, 0, false),
+            classify_in_camera_stabilization(None, "GoPro", 0, 0, false, false),
             StabilizationVerdict::NotStabilized
         );
     }
@@ -1004,7 +1042,7 @@ mod tests {
         // no compensation stream to subtract, so "on" means "cannot process".
         // Compensation counts are non-zero to prove the Sony gate rejects them
         // before the counts are ever consulted.
-        let verdict = classify_in_camera_stabilization(Some(true), "Nikon", 720, 720, false);
+        let verdict = classify_in_camera_stabilization(Some(true), "Nikon", 720, 720, false, false);
         assert_eq!(verdict, StabilizationVerdict::NoCompensation);
         assert!(verdict.blocks_processing());
     }
@@ -1013,7 +1051,7 @@ mod tests {
     fn canon_stabilizer_signal_is_untrusted_and_never_blocks() {
         // Canon's CNDM flag produces false positives even with first-party RF/EF
         // lenses. Keep the raw flag for diagnostics, but never let it skip a job.
-        let verdict = classify_in_camera_stabilization(Some(true), "Canon", 0, 0, false);
+        let verdict = classify_in_camera_stabilization(Some(true), "Canon", 0, 0, false, false);
         assert_eq!(verdict.as_str(), "ignored_untrusted_signal");
         assert!(!verdict.blocks_processing());
     }
@@ -1021,7 +1059,7 @@ mod tests {
     #[test]
     fn sony_with_ibis_compensation_is_allowed() {
         // Tier 2: body IBIS described, lens OSS absent (A7S3 baseline).
-        let verdict = classify_in_camera_stabilization(Some(true), "Sony", 720, 0, false);
+        let verdict = classify_in_camera_stabilization(Some(true), "Sony", 720, 0, false, false);
         assert_eq!(verdict, StabilizationVerdict::CompensationAvailable);
         assert!(!verdict.blocks_processing());
     }
@@ -1030,7 +1068,7 @@ mod tests {
     fn sony_with_both_compensation_streams_is_allowed() {
         // Tier 3: both streams described.
         assert_eq!(
-            classify_in_camera_stabilization(Some(true), "Sony", 720, 720, false),
+            classify_in_camera_stabilization(Some(true), "Sony", 720, 720, false, false),
             StabilizationVerdict::CompensationAvailable
         );
     }
@@ -1038,7 +1076,7 @@ mod tests {
     #[test]
     fn sony_without_any_compensation_blocks() {
         // Tier 1: stabilizer engaged but nothing recorded (A6400 baseline).
-        let verdict = classify_in_camera_stabilization(Some(true), "Sony", 0, 0, false);
+        let verdict = classify_in_camera_stabilization(Some(true), "Sony", 0, 0, false, false);
         assert_eq!(verdict, StabilizationVerdict::NoCompensation);
         assert!(verdict.blocks_processing());
     }
@@ -1049,7 +1087,7 @@ mod tests {
         // clip arrives here with ois_points == 1. Testing the emptiness of the
         // OSS stream instead of the sentinel would let exactly the clip that
         // most needs blocking through.
-        let verdict = classify_in_camera_stabilization(Some(true), "Sony", 0, 1, true);
+        let verdict = classify_in_camera_stabilization(Some(true), "Sony", 0, 1, true, false);
         assert_eq!(verdict, StabilizationVerdict::UnsupportedLens);
         assert!(verdict.blocks_processing());
     }
@@ -1059,38 +1097,62 @@ mod tests {
         // The lens is optically moving the image and never reports by how much.
         // A fully described body IBIS stream does not make that recoverable.
         assert_eq!(
-            classify_in_camera_stabilization(Some(true), "Sony", 720, 1, true),
+            classify_in_camera_stabilization(Some(true), "Sony", 720, 1, true, false),
             StabilizationVerdict::UnsupportedLens
         );
     }
 
     #[test]
+    fn gyroflow_proto_with_ibis_or_ois_is_compensation_available() {
+        // Non-Sony, Canon-branded, and Sony-branded Protobuf clips with IBIS/OIS streams
+        // provide explicit compensation regardless of camera brand.
+        for brand in ["Panasonic", "Canon", "Sony", "TestCam"] {
+            assert_eq!(
+                classify_in_camera_stabilization(Some(true), brand, 100, 0, false, true),
+                StabilizationVerdict::CompensationAvailable
+            );
+            assert_eq!(
+                classify_in_camera_stabilization(Some(true), brand, 0, 100, false, true),
+                StabilizationVerdict::CompensationAvailable
+            );
+            assert_eq!(
+                classify_in_camera_stabilization(Some(true), brand, 0, 0, false, true),
+                StabilizationVerdict::NoCompensation
+            );
+            assert_eq!(
+                classify_in_camera_stabilization(Some(true), brand, 100, 1, true, true),
+                StabilizationVerdict::UnsupportedLens
+            );
+        }
+    }
+
+    #[test]
     fn keep_video_gyro_sony_with_samples_is_true() {
-        assert!(compute_keep_video_gyro(false, "Sony", true, false));
+        assert!(compute_keep_video_gyro(false, "Sony", true, false, false));
     }
 
     #[test]
     fn keep_video_gyro_sony_without_samples_is_false() {
-        assert!(!compute_keep_video_gyro(false, "Sony", false, false));
+        assert!(!compute_keep_video_gyro(false, "Sony", false, false, false));
     }
 
     #[test]
     fn keep_video_gyro_komodo_is_true() {
         // RED Komodo is trusted regardless of the Sony clause / sample presence.
-        assert!(compute_keep_video_gyro(true, "RED", false, false));
+        assert!(compute_keep_video_gyro(true, "RED", false, false, false));
     }
 
     #[test]
     fn keep_video_gyro_canon_with_samples_is_true() {
         // Canon bodies with embedded per-frame gyro (R5 II / R6 II / R1 …) are
         // trusted, same as Sony.
-        assert!(compute_keep_video_gyro(false, "Canon", true, false));
+        assert!(compute_keep_video_gyro(false, "Canon", true, false, false));
     }
 
     #[test]
     fn keep_video_gyro_canon_without_samples_is_false() {
         // A Canon clip with no embedded motion keeps the external-IMU override path.
-        assert!(!compute_keep_video_gyro(false, "Canon", false, false));
+        assert!(!compute_keep_video_gyro(false, "Canon", false, false, false));
     }
 
     #[test]
@@ -1099,11 +1161,11 @@ mod tests {
         // Canon must reach the same verdict either way, so a future caller that gets
         // the container detection wrong cannot silently flip them.
         for is_braw in [false, true] {
-            assert!(compute_keep_video_gyro(true, "RED", false, is_braw));
-            assert!(compute_keep_video_gyro(false, "Sony", true, is_braw));
-            assert!(compute_keep_video_gyro(false, "Canon", true, is_braw));
-            assert!(!compute_keep_video_gyro(false, "Sony", false, is_braw));
-            assert!(!compute_keep_video_gyro(false, "Canon", false, is_braw));
+            assert!(compute_keep_video_gyro(true, "RED", false, is_braw, false));
+            assert!(compute_keep_video_gyro(false, "Sony", true, is_braw, false));
+            assert!(compute_keep_video_gyro(false, "Canon", true, is_braw, false));
+            assert!(!compute_keep_video_gyro(false, "Sony", false, is_braw, false));
+            assert!(!compute_keep_video_gyro(false, "Canon", false, is_braw, false));
         }
     }
 
@@ -1112,7 +1174,7 @@ mod tests {
         // A Blackmagic body recording .braw (BMCC 6K, BMPCC, URSA, Pyxis …) writes
         // its IMU into the metadata track on the container timebase, so it is
         // frame-aligned by construction.
-        assert!(compute_keep_video_gyro(false, "Blackmagic", true, true));
+        assert!(compute_keep_video_gyro(false, "Blackmagic", true, true, false));
     }
 
     #[test]
@@ -1120,22 +1182,22 @@ mod tests {
         // telemetry-parser returns "Blackmagic RAW" when the model could not be
         // identified. The brand test must be a prefix match, not equality, or these
         // clips silently fall back to the external-IMU path.
-        assert!(compute_keep_video_gyro(false, "Blackmagic RAW", true, true));
+        assert!(compute_keep_video_gyro(false, "Blackmagic RAW", true, true, false));
     }
 
     #[test]
     fn keep_video_gyro_blackmagic_without_samples_is_false() {
         // Older Blackmagic bodies have no IMU at all; they keep the external-IMU
         // override path.
-        assert!(!compute_keep_video_gyro(false, "Blackmagic", false, true));
+        assert!(!compute_keep_video_gyro(false, "Blackmagic", false, true, false));
     }
 
     #[test]
     fn keep_video_gyro_blackmagic_non_braw_container_is_false() {
         // Scope boundary: Blackmagic ProRes .mov and CinemaDNG carry the same
         // mogy/moac samples but are deliberately left on the external-IMU path.
-        assert!(!compute_keep_video_gyro(false, "Blackmagic", true, false));
-        assert!(!compute_keep_video_gyro(false, "Blackmagic RAW", true, false));
+        assert!(!compute_keep_video_gyro(false, "Blackmagic", true, false, false));
+        assert!(!compute_keep_video_gyro(false, "Blackmagic RAW", true, false, false));
     }
 
     #[test]
@@ -1143,8 +1205,8 @@ mod tests {
         // A Video Assist recording is also a .braw container, but camera_type() is
         // the *source* camera's manufacturer. Only the brand test separates it, so
         // this locks in why the container flag alone is not sufficient.
-        assert!(!compute_keep_video_gyro(false, "Panasonic", true, true));
-        assert!(!compute_keep_video_gyro(false, "Fujifilm", true, true));
+        assert!(!compute_keep_video_gyro(false, "Panasonic", true, true, false));
+        assert!(!compute_keep_video_gyro(false, "Fujifilm", true, true, false));
     }
 
     #[test]
@@ -1152,10 +1214,17 @@ mod tests {
         // Non-Komodo RED (even with samples) and unrelated bodies are not trusted
         // by the generic clause (RED's own IMU is cleared separately). The container
         // flag must not let any of them through either.
-        assert!(!compute_keep_video_gyro(false, "RED", true, false));
-        assert!(!compute_keep_video_gyro(false, "RED", true, true));
-        assert!(!compute_keep_video_gyro(false, "Nikon", true, false));
-        assert!(!compute_keep_video_gyro(false, "Nikon", true, true));
+        assert!(!compute_keep_video_gyro(false, "RED", true, false, false));
+        assert!(!compute_keep_video_gyro(false, "RED", true, true, false));
+        assert!(!compute_keep_video_gyro(false, "Nikon", true, false, false));
+        assert!(!compute_keep_video_gyro(false, "Nikon", true, true, false));
+    }
+
+    #[test]
+    fn keep_video_gyro_gyroflow_proto_trusts_gyro_samples_for_any_brand() {
+        assert!(compute_keep_video_gyro(false, "SIGMA", true, false, true));
+        assert!(compute_keep_video_gyro(false, "Panasonic", true, false, true));
+        assert!(!compute_keep_video_gyro(false, "SIGMA", false, false, true));
     }
 
     #[test]

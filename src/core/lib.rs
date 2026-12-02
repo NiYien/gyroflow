@@ -2,7 +2,6 @@
 // Copyright © 2021-2022 Adrian <adrian.eddy at gmail>
 #![recursion_limit = "256"]
 
-#[cfg(feature = "opencv")]
 pub mod calibration;
 pub mod camera_identifier;
 pub mod distribution;
@@ -1169,7 +1168,7 @@ impl StabilizationManager {
         url: &str,
         preserve_existing_readout_if_missing: bool,
     ) {
-        self.apply_main_video_telemetry_impl(md, url, preserve_existing_readout_if_missing, true);
+        self.apply_telemetry_metadata(md, url, preserve_existing_readout_if_missing, true, true);
     }
 
     pub fn apply_main_video_telemetry_without_lens_group(
@@ -1178,29 +1177,33 @@ impl StabilizationManager {
         url: &str,
         preserve_existing_readout_if_missing: bool,
     ) {
-        self.apply_main_video_telemetry_impl(md, url, preserve_existing_readout_if_missing, false);
+        self.apply_telemetry_metadata(md, url, preserve_existing_readout_if_missing, false, true);
     }
 
-    fn apply_main_video_telemetry_impl(
+    fn apply_telemetry_metadata(
         &self,
         md: &mut gyro_source::FileMetadata,
         url: &str,
         preserve_existing_readout_if_missing: bool,
         apply_lens_group: bool,
+        apply_lens_profile: bool,
     ) {
         if md
             .detected_source
             .as_ref()
             .map(|v| v.starts_with("GoPro "))
             .unwrap_or_default()
+            && !md.is_gyroflow_proto
         {
             // If gopro reports rolling shutter value, it already applied it, ie. the video is already corrected
             md.frame_readout_time = None;
         }
 
-        let baseline = self.lens.read().clone();
-        if let Some(profile) = self.video_lens_profile(md, url, apply_lens_group, Some(&baseline)) {
-            *self.lens.write() = profile;
+        if apply_lens_profile {
+            let baseline = self.lens.read().clone();
+            if let Some(profile) = self.video_lens_profile(md, url, apply_lens_group, Some(&baseline)) {
+                *self.lens.write() = profile;
+            }
         }
 
         let record_fps_applied = md
@@ -1229,6 +1232,7 @@ impl StabilizationManager {
             .as_ref()
             .map(|v| v.starts_with("Blackmagic "))
             .unwrap_or_default()
+            && !md.is_gyroflow_proto
         {
             if let Some(rot) = md.additional_data.get("rotation").and_then(|x| x.as_u64()) {
                 if rot == 90 || rot == 270 {
@@ -1273,6 +1277,7 @@ impl StabilizationManager {
         // lens_profile is None pre-batch and Some (injected) in the batch path, and
         // the matched md there is SenseFlow, so this never fires during batch apply.
         let canon_defer_lens = md.lens_profile.is_none()
+            && !md.is_gyroflow_proto
             && md
                 .detected_source
                 .as_deref()
@@ -1416,6 +1421,24 @@ impl StabilizationManager {
         self.keyframes.write().clear();
     }
 
+    fn is_gyroflow_proto_jsonl_stream<T: Read + Seek>(url: &str, stream: &mut T) -> bool {
+        let filename = filesystem::get_filename(url);
+        let is_jsonl_ext = filename
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+        if !is_jsonl_ext {
+            return false;
+        }
+        let Ok(pos) = stream.stream_position() else {
+            return false;
+        };
+        let mut buf = Vec::with_capacity(4096);
+        let read_ok = stream.by_ref().take(64 * 1024).read_to_end(&mut buf).is_ok();
+        let _ = stream.seek(std::io::SeekFrom::Start(pos));
+        read_ok && telemetry_parser::gyroflow::GyroflowProtobuf::is_jsonl_stream(&buf)
+    }
+
     pub fn load_gyro_data<T: Read + Seek, F: Fn(f64)>(
         &self,
         stream: &mut T,
@@ -1435,6 +1458,9 @@ impl StabilizationManager {
             options.header_only,
             options.time_range_ms
         );
+        let proto_jsonl_override = !is_main_video
+            && !options.bypass_builtin_gyro_arbitration
+            && Self::is_gyroflow_proto_jsonl_stream(url, stream);
         let backup_lens_data = if !is_main_video {
             let gyro = self.gyro.read();
             let fm = gyro.file_metadata.read();
@@ -1446,6 +1472,7 @@ impl StabilizationManager {
             // apply_match). The deep-match probe is the single sanctioned
             // exception: it loads the external IMU on explicit user request and
             // restores the built-in gyro from its snapshot afterwards.
+            // Explicit GyroflowProtobuf JSONL files also override built-in video gyro.
             if fm.keep_video_gyro && options.bypass_builtin_gyro_arbitration {
                 log::info!(
                     target: "sync",
@@ -1455,37 +1482,43 @@ impl StabilizationManager {
                 );
             }
             if fm.keep_video_gyro && !options.bypass_builtin_gyro_arbitration {
-                let is_canon = fm
-                    .detected_source
-                    .as_deref()
-                    .map_or(false, |s| s.starts_with("Canon"));
-                let is_bmd = fm
-                    .detected_source
-                    .as_deref()
-                    .map_or(false, |s| s.starts_with("Blackmagic"));
-                if fm.is_komodo {
+                if proto_jsonl_override {
                     log::info!(
-                        "[red_arbitration] main video is RED Komodo, ignoring external IMU file: {url}"
-                    );
-                } else if is_canon {
-                    log::info!(
-                        "[canon_arbitration] main video is Canon with built-in gyro, ignoring external IMU file: {url}"
-                    );
-                } else if is_bmd {
-                    log::info!(
-                        "[bmd_arbitration] main video is Blackmagic with built-in gyro, ignoring external IMU file: {url}"
+                        "[proto_arbitration] overriding built-in video gyro with GyroflowProtobuf JSONL: {url}"
                     );
                 } else {
+                    let is_canon = fm
+                        .detected_source
+                        .as_deref()
+                        .map_or(false, |s| s.starts_with("Canon"));
+                    let is_bmd = fm
+                        .detected_source
+                        .as_deref()
+                        .map_or(false, |s| s.starts_with("Blackmagic"));
+                    if fm.is_komodo {
+                        log::info!(
+                            "[red_arbitration] main video is RED Komodo, ignoring external IMU file: {url}"
+                        );
+                    } else if is_canon {
+                        log::info!(
+                            "[canon_arbitration] main video is Canon with built-in gyro, ignoring external IMU file: {url}"
+                        );
+                    } else if is_bmd {
+                        log::info!(
+                            "[bmd_arbitration] main video is Blackmagic with built-in gyro, ignoring external IMU file: {url}"
+                        );
+                    } else {
+                        log::info!(
+                            "[sony_arbitration] main video is Sony with built-in gyro, ignoring external IMU file: {url}"
+                        );
+                    }
                     log::info!(
-                        "[sony_arbitration] main video is Sony with built-in gyro, ignoring external IMU file: {url}"
+                        "[load_gyro_data] end url='{}' elapsed_ms={:.1} skipped=builtin_gyro_external_imu",
+                        url,
+                        t_total.elapsed().as_secs_f64() * 1000.0
                     );
+                    return Ok(());
                 }
-                log::info!(
-                    "[load_gyro_data] end url='{}' elapsed_ms={:.1} skipped=builtin_gyro_external_imu",
-                    url,
-                    t_total.elapsed().as_secs_f64() * 1000.0
-                );
-                return Ok(());
             }
             Some((
                 fm.lens_params.clone(),
@@ -1558,8 +1591,14 @@ impl StabilizationManager {
         };
         if cancel_flag.load(SeqCst) { return Ok(()); }
 
+        let is_gyroflow_proto = md.is_gyroflow_proto;
         if is_main_video {
             self.apply_main_video_telemetry(&mut md, &url, false);
+        } else if is_gyroflow_proto {
+            let has_proto_lens = md.lens_profile.is_some()
+                || md.lens_geometry_count() > 0
+                || md.unit_pixel_focal_length.is_some();
+            self.apply_telemetry_metadata(&mut md, &url, true, true, has_proto_lens);
         } else {
             log::info!(
                 "Not a main video, clearing {} per-frame offsets",
@@ -1573,9 +1612,11 @@ impl StabilizationManager {
                 md.lens_params = backup_params;
             }
             if let Some((source, time, direction)) = backup_readout {
-                md.frame_readout_time = time;
-                md.frame_readout_direction = direction;
-                md.restore_lumix_readout_metadata(&source);
+                if md.frame_readout_time.is_none() {
+                    md.frame_readout_time = time;
+                    md.frame_readout_direction = direction;
+                    md.restore_lumix_readout_metadata(&source);
+                }
             }
             if md.lens_positions.is_empty() {
                 md.lens_positions = backup_positions;
@@ -1599,7 +1640,7 @@ impl StabilizationManager {
                 let mut gyro = self.gyro.write();
                 gyro.load_from_telemetry(md);
                 gyro.file_load_options = options.clone();
-                gyro.all_metadata = is_main_video;
+                gyro.all_metadata = is_main_video || is_gyroflow_proto;
                 let fm = gyro.file_metadata.read();
                 (
                     fm.raw_imu.len(),

@@ -2,6 +2,7 @@
 // Copyright © 2022 Adrian <adrian.eddy at gmail>
 
 pub(crate) mod sensor_projection;
+mod generic_polynomial;
 mod insta360;
 mod opencv_fisheye;
 mod opencv_standard;
@@ -10,12 +11,67 @@ mod poly5;
 mod ptlens;
 pub mod sony;
 
+pub use self::{
+    generic_polynomial::GenericPolynomial, opencv_fisheye::OpenCVFisheye,
+    opencv_standard::OpenCVStandard,
+};
+
 mod digital_stretch;
 mod gopro6_superview;
 mod gopro_hyperview;
 mod gopro_superview;
 
 use super::KernelParams;
+
+/// Scalar trait implemented for `f32` and `f64` so lens projections share a single implementation across the f32
+/// renderer and the f64 calibrator.
+pub trait Real:
+    Copy
+    + PartialOrd
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + std::ops::Mul<Output = Self>
+    + std::ops::Div<Output = Self>
+{
+    fn from_f64(v: f64) -> Self;
+    fn sqrt(self) -> Self;
+    fn atan2(self, x: Self) -> Self;
+}
+
+impl Real for f32 {
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn sqrt(self) -> Self {
+        self.sqrt()
+    }
+    #[inline(always)]
+    fn atan2(self, x: Self) -> Self {
+        self.atan2(x)
+    }
+}
+
+impl Real for f64 {
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn sqrt(self) -> Self {
+        self.sqrt()
+    }
+    #[inline(always)]
+    fn atan2(self, x: Self) -> Self {
+        self.atan2(x)
+    }
+}
+
+#[inline(always)]
+pub fn c<T: Real>(v: f64) -> T {
+    T::from_f64(v)
+}
 
 macro_rules! impl_models {
     ($($name:ident => $class:ty,)*) => {
@@ -58,6 +114,13 @@ macro_rules! impl_models {
             pub fn opencl_functions(&self) -> &'static str { match &self.inner { $(DistortionModels::$name(x) => x.opencl_functions(),)* } }
             pub fn wgsl_functions(&self)   -> &'static str { match &self.inner { $(DistortionModels::$name(x) => x.wgsl_functions(),)* } }
 
+            pub fn uses_camera_mesh(&self) -> bool {
+                matches!(
+                    &self.inner,
+                    DistortionModels::Sony(_) | DistortionModels::GenericPolynomial(_)
+                )
+            }
+
             pub fn from_name(id: &str) -> Self {
                 $(
                     if <$class>::id() == id { return Self { inner: DistortionModels::$name(Default::default()) }; }
@@ -70,13 +133,14 @@ macro_rules! impl_models {
 
 impl_models! {
     // Physical lenses
-    OpenCVFisheye  => opencv_fisheye::OpenCVFisheye,
-    OpenCVStandard => opencv_standard::OpenCVStandard,
-    Poly3          => poly3::Poly3,
-    Poly5          => poly5::Poly5,
-    PtLens         => ptlens::PtLens,
-    Insta360       => insta360::Insta360,
-    Sony           => sony::Sony,
+    OpenCVFisheye     => opencv_fisheye::OpenCVFisheye,
+    OpenCVStandard    => opencv_standard::OpenCVStandard,
+    Poly3             => poly3::Poly3,
+    Poly5             => poly5::Poly5,
+    PtLens            => ptlens::PtLens,
+    Insta360          => insta360::Insta360,
+    Sony              => sony::Sony,
+    GenericPolynomial => generic_polynomial::GenericPolynomial,
 
     // Digital lenses (ie. post-processing)
     GoProSuperview => gopro_superview::GoProSuperview,
@@ -159,7 +223,8 @@ impl DistortionModel {
             | M::Poly3(_)
             | M::Poly5(_)
             | M::PtLens(_)
-            | M::Sony(_) => true,
+            | M::Sony(_)
+            | M::GenericPolynomial(_) => true,
             // k = [k1 k2 p1 p2 k3 k4 k5 k6 s1 s2 s3 s4 ...]: p1 p2 tangential, s1..s4 thin prism
             M::OpenCVStandard(_) => {
                 params.k[2] == 0.0

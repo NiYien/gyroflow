@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright © 2023 Adrian <adrian.eddy at gmail>
 
+pub mod generic_polynomial;
 pub mod insta360;
 pub mod opencv_fisheye;
 pub mod opencv_standard;
@@ -66,6 +67,7 @@ impl_models! {
     ptlens::PtLens,
     insta360::Insta360,
     sony::Sony,
+    generic_polynomial::GenericPolynomial,
 
     // Digital lenses (ie. post-processing)
     gopro_superview::GoProSuperview,

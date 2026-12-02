@@ -410,6 +410,7 @@ fn native_cuda_gpu_compiles_production_models_and_flag_specializations() {
         "ptlens",
         "insta360",
         "sony",
+        "generic_polynomial",
     ] {
         for interpolation in [2, 4, 8, 10, 11, 12, 13] {
             params.interpolation = interpolation;

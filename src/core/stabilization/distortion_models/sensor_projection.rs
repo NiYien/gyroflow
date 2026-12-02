@@ -437,6 +437,24 @@ fn forward_with_jacobian(
             radial(p, r * scale, derivative)?
         }
         M::Sony(_) => sony_forward(p, params)?,
+        M::GenericPolynomial(_) if k[..12].iter().all(|v| *v == 0.0) => (p, Matrix2::identity()),
+        M::GenericPolynomial(_) => {
+            let theta = r.atan();
+            let mut dcoeffs = [0.0_f64; 12];
+            for i in 0..12 {
+                dcoeffs[i] = (i as f64 + 1.0) * k[i];
+            }
+            if !positive_through(&dcoeffs, theta) {
+                return None;
+            }
+            let mut poly_over_theta = 0.0_f64;
+            let mut derivative = 0.0_f64;
+            for i in (0..12).rev() {
+                poly_over_theta = poly_over_theta * theta + k[i];
+                derivative = derivative * theta + dcoeffs[i];
+            }
+            radial(p, theta * poly_over_theta, derivative / (1.0 + r2))?
+        }
         M::OpenCVStandard(_) | M::Insta360(_) => {
             let (v, prefix) = if matches!(&model.inner, M::Insta360(_)) {
                 let length = (1.0 + r2).sqrt();
@@ -555,6 +573,8 @@ pub(crate) fn inverse(
         && params.k[..12].iter().all(|v| *v == 0.0))
         || (matches!(&model.inner, DistortionModels::OpenCVFisheye(_))
             && params.k[..4].iter().all(|v| *v == 0.0))
+        || (matches!(&model.inner, DistortionModels::GenericPolynomial(_))
+            && params.k[..12].iter().all(|v| *v == 0.0))
     {
         return Some(target);
     }
@@ -619,6 +639,11 @@ mod tests {
                     *out = v as f32;
                 }
             }
+            "generic_polynomial" => {
+                p.k[..8].copy_from_slice(&[
+                    1.0, 0.02, -0.04, 0.005, 0.002, -0.0005, 0.0002, 0.0001,
+                ]);
+            }
             _ => unreachable!(),
         }
         p
@@ -634,6 +659,7 @@ mod tests {
             "ptlens",
             "insta360",
             "sony",
+            "generic_polynomial",
         ] {
             let model = DistortionModel::from_name(name);
             for focal in [500.0, 15000.0] {
@@ -744,6 +770,7 @@ mod tests {
             "ptlens",
             "insta360",
             "sony",
+            "generic_polynomial",
         ] {
             let model = DistortionModel::from_name(name);
             let params = kernel(name);

@@ -3206,6 +3206,20 @@ Item {
             }
             if (!urls.length) return;
 
+            try {
+                const jsonlPairs = JSON.parse(render_queue.jsonl_video_pairs(
+                    JSON.stringify(urls.map(u => u.toString())),
+                    JSON.stringify(fileDialog.extensions)
+                ));
+                for (const pair of jsonlPairs) {
+                    crmProxyGyroByProxy[pair.video_url] = pair.jsonl_url;
+                }
+            } catch (e) {
+                console.log("jsonl_video_pairs failed:", e);
+            }
+            urls = urls.filter(u => !filesystem.get_filename(u).toLowerCase().endsWith(".jsonl"));
+            if (!urls.length) return;
+
             let foldersWithoutAccess = [];
             let additional = prepareBatchAdditionalData(window.getAdditionalProjectData());
             const deferIosPhotoOutput = window.deferIosPhotoQueueOutputCheck(urls);
@@ -3332,7 +3346,7 @@ Item {
             }
             if (otherUrls.length > 0) loader.updateStatus();
             if (redRawUrls.length > 0) {
-                r3dSeqLoader.startSequential(redRawUrls, additional);
+                r3dSeqLoader.startSequential(redRawUrls, additional, crmProxyGyroByProxy);
             }
             // Filename sorting happens in onAdded (per-job, after q.push).
             // add_file returns synchronously but the actual model insertion is
@@ -3369,6 +3383,7 @@ Item {
                 return;
             }
             let videoUrls = [];
+            let jsonlUrls = [];
             // Gyro files registered during this drop; used to tell "nothing
             // usable in the selection" (prompt) apart from "gyro-only
             // selection" (legitimate silent path) when no videos were found.
@@ -3441,6 +3456,17 @@ Item {
                     } catch (e) {
                         console.log("list_crm_proxy_files_in_folder failed:", e);
                     }
+                    try {
+                        const jsonlStr = render_queue.list_jsonl_files_in_folder(url.toString());
+                        const jsonlMore = JSON.parse(jsonlStr);
+                        for (const j of jsonlMore) {
+                            jsonlUrls.push(j);
+                        }
+                    } catch (e) {
+                        console.log("list_jsonl_files_in_folder failed:", e);
+                    }
+                } else if (fname.endsWith(".jsonl")) {
+                    jsonlUrls.push(url);
                 } else {
                     videoUrls.push(url);
                 }
@@ -3461,12 +3487,13 @@ Item {
                     console.log("[queue_drop:drop] reason=all_sequences_cancelled");
                     return;
                 }
+                const submitUrls = jsonlUrls.length ? videoUrls.concat(jsonlUrls) : videoUrls;
                 const firstVideoUrl = render_queue.first_renderable_video_file(
                     JSON.stringify(videoUrls.map(u => u.toString())),
                     JSON.stringify(fileDialog.extensions)
                 );
                 if (!firstVideoUrl) {
-                    add("", videoUrls);
+                    add("", submitUrls);
                 } else {
                     // [queue-batch-streamline T4] 使用 Export 设置的默认路径，跳过弹窗
                     let outFolder = "";
@@ -3479,12 +3506,12 @@ Item {
                                 if (window.exportSettings) {
                                     window.exportSettings.queueFixedOutputPath = folder_url;
                                 }
-                                add(folder_url, videoUrls);
+                                add(folder_url, submitUrls);
                             });
                             return;
                         }
                     }
-                    add(outFolder, videoUrls);
+                    add(outFolder, submitUrls);
                 }
             };
             // Sequences without telemetry fps need a frame-rate prompt. Chain
@@ -3704,10 +3731,12 @@ Item {
         id: r3dSeqLoader;
         property var queue: []
         property string additional: ""
+        property var gyroByVideo: ({})
         property bool waiting: false
-        function startSequential(urls: list<url>, additionalData: string): void {
+        function startSequential(urls: list<url>, additionalData: string, gyroByVideoArg: var): void {
             queue = [...urls];
             additional = additionalData;
+            gyroByVideo = gyroByVideoArg || {};
             waiting = false;
             loadNext();
         }
@@ -3718,7 +3747,7 @@ Item {
             }
             waiting = true;
             const url = queue.shift();
-            const job_id = render_queue.add_file(url.toString(), "", additional);
+            const job_id = render_queue.add_file(url.toString(), gyroByVideo[url.toString()] || "", additional);
             if (window.useMobileWorkspace) window.rememberMobileDefaults(job_id, url.toString());
             if (job_id > 0) {
                 root.trackPendingFile(job_id, url.toString());

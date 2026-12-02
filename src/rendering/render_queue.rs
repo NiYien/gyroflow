@@ -1662,6 +1662,13 @@ fn builtin_gyro_sync_policy(md: &FileMetadata) -> BuiltinGyroSyncPolicy {
     if !md.keep_video_gyro {
         return BuiltinGyroSyncPolicy::NotApplicable;
     }
+    if md.is_gyroflow_proto {
+        return if md.has_accurate_timestamps {
+            BuiltinGyroSyncPolicy::Skip
+        } else {
+            BuiltinGyroSyncPolicy::NotApplicable
+        };
+    }
     match md.detected_source.as_deref() {
         Some(src) if src.starts_with("Canon") => {
             if canon_active_frame_time_offset_ms(md).is_some() {
@@ -1780,6 +1787,9 @@ pub(crate) fn stabilize_step_pending(
         return true;
     }
     if md.keep_video_gyro {
+        if md.is_gyroflow_proto {
+            return !md.has_accurate_timestamps;
+        }
         match md.detected_source.as_deref() {
             Some(src) if src.starts_with("Canon") => {
                 canon_active_frame_time_offset_ms(md).is_none()
@@ -2306,6 +2316,8 @@ pub struct RenderQueue {
         qt_method!(fn(&self, folder_url: String, extensions_json: String) -> QString),
     list_crm_proxy_files_in_folder:
         qt_method!(fn(&self, folder_url: String, extensions_json: String) -> QString),
+    list_jsonl_files_in_folder:
+        qt_method!(fn(&self, folder_url: String) -> QString),
     filter_paired_gyroflow_siblings:
         qt_method!(fn(&self, urls_json: String, extensions_json: String) -> QString),
     filter_raw_proxy_siblings:
@@ -2313,6 +2325,7 @@ pub struct RenderQueue {
     filter_non_source_inputs: qt_method!(fn(&self, urls_json: String) -> QString),
     crm_proxy_pair: qt_method!(fn(&self, urls_json: String) -> QString),
     crm_proxy_pairs: qt_method!(fn(&self, urls_json: String) -> QString),
+    jsonl_video_pairs: qt_method!(fn(&self, urls_json: String, extensions_json: String) -> QString),
     first_renderable_video_file:
         qt_method!(fn(&self, urls_json: String, extensions_json: String) -> QString),
     is_gyro_mix_file: qt_method!(fn(&self, url: String) -> bool),
@@ -12429,6 +12442,86 @@ impl RenderQueue {
         QString::from(serde_json::to_string(&urls).unwrap_or_else(|_| "[]".to_string()))
     }
 
+    fn list_jsonl_files_in_folder(&self, folder_url: String) -> QString {
+        const MAX_VIDEO_FOLDER_DEPTH: usize = MAX_VIDEO_FOLDER_IMPORT_DEPTH;
+        const MAX_VIDEO_FOLDER_RESULTS: usize = 600;
+
+        #[cfg(target_os = "android")]
+        if folder_url.starts_with("content://") {
+            let list = |u: &str| Self::saf_list_entries(u);
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            scan_saf_folder(
+                &folder_url,
+                0,
+                MAX_VIDEO_FOLDER_DEPTH,
+                MAX_VIDEO_FOLDER_RESULTS,
+                &list,
+                &|f| f.ends_with(".jsonl"),
+                &mut candidates,
+            );
+            let mut urls: Vec<String> = candidates.into_iter().map(|(_, u)| u).collect();
+            urls.sort();
+            return QString::from(serde_json::to_string(&urls).unwrap_or_else(|_| "[]".to_string()));
+        }
+
+        let path = filesystem::url_to_path(&folder_url);
+        let dir = std::path::Path::new(&path);
+        if !dir.is_dir() {
+            return QString::from("[]");
+        }
+        let mut found: Vec<std::path::PathBuf> = Vec::new();
+        Self::scan_jsonl_folder(dir, 0, MAX_VIDEO_FOLDER_DEPTH, MAX_VIDEO_FOLDER_RESULTS, &mut found);
+        let urls: Vec<String> = found
+            .iter()
+            .map(|p| filesystem::path_to_url(&p.to_string_lossy()))
+            .collect();
+        QString::from(serde_json::to_string(&urls).unwrap_or_else(|_| "[]".to_string()))
+    }
+
+    fn scan_jsonl_folder(
+        dir: &std::path::Path,
+        depth: usize,
+        max_depth: usize,
+        max_results: usize,
+        out: &mut Vec<std::path::PathBuf>,
+    ) {
+        if depth > max_depth || out.len() >= max_results {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                subdirs.push(p);
+            } else if p.is_file() && !is_ignored_system_file_path(&p) {
+                files.push(p);
+            }
+        }
+        files.sort();
+        subdirs.sort();
+        for p in files {
+            if out.len() >= max_results {
+                return;
+            }
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+            {
+                out.push(p);
+            }
+        }
+        for d in subdirs {
+            if out.len() >= max_results {
+                return;
+            }
+            Self::scan_jsonl_folder(&d, depth + 1, max_depth, max_results, out);
+        }
+    }
+
     // JNI-backed enumeration adapter feeding `scan_saf_folder`. Errors degrade
     // to an empty listing (subtree skipped, scan continues), matching how the
     // std::fs scanners treat unreadable directories.
@@ -12829,6 +12922,13 @@ impl RenderQueue {
     fn crm_proxy_pairs(&self, urls_json: String) -> QString {
         let urls: Vec<String> = serde_json::from_str(&urls_json).unwrap_or_default();
         let result = crm_proxy_pairs_impl(&urls);
+        QString::from(serde_json::to_string(&result).unwrap_or_else(|_| "[]".to_string()))
+    }
+
+    fn jsonl_video_pairs(&self, urls_json: String, extensions_json: String) -> QString {
+        let urls: Vec<String> = serde_json::from_str(&urls_json).unwrap_or_default();
+        let extensions: Vec<String> = serde_json::from_str(&extensions_json).unwrap_or_default();
+        let result = jsonl_video_pairs_impl(&urls, &extensions);
         QString::from(serde_json::to_string(&result).unwrap_or_else(|_| "[]".to_string()))
     }
 
@@ -19556,17 +19656,132 @@ fn accepted_drop_extensions(extensions: &[String]) -> HashSet<String> {
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct JsonlVideoPair {
+    video_url: String,
+    jsonl_url: String,
+}
+
+fn jsonl_url_parts(url: &str) -> Option<(String, String, String)> {
+    if is_ignored_system_file_url(url) {
+        return None;
+    }
+    let _ext = file_extension(url)?;
+    let filename = filesystem::get_filename(url);
+    let dot = filename.rfind('.')?;
+    if dot == 0 {
+        return None;
+    }
+    let stem_lower = filename[..dot].to_ascii_lowercase();
+    if stem_lower.is_empty() {
+        return None;
+    }
+    let proxy_base_lower = stem_lower
+        .strip_suffix("_proxy")
+        .filter(|base| !base.is_empty())
+        .unwrap_or(&stem_lower)
+        .to_string();
+    let folder = raw_proxy_folder_key(url).unwrap_or_default();
+    Some((folder, stem_lower, proxy_base_lower))
+}
+
+fn jsonl_video_pairs_impl(urls: &[String], extensions: &[String]) -> Vec<JsonlVideoPair> {
+    let accepted_exts = accepted_drop_extensions(extensions);
+    let mut jsonls: Vec<(String, String, String)> = Vec::new();
+    let mut videos: Vec<(String, String, String, String)> = Vec::new();
+
+    for url in urls {
+        if is_ignored_system_file_url(url) {
+            continue;
+        }
+        let Some(ext) = file_extension(url) else {
+            continue;
+        };
+        if ext == "jsonl" {
+            if let Some((folder, stem_lower, _)) = jsonl_url_parts(url) {
+                jsonls.push((url.clone(), folder, stem_lower));
+            }
+        } else if ext != "gyroflow" && accepted_exts.contains(&ext) {
+            if let Some((folder, stem_lower, proxy_base_lower)) = jsonl_url_parts(url) {
+                videos.push((url.clone(), folder, stem_lower, proxy_base_lower));
+            }
+        }
+    }
+
+    if jsonls.is_empty() || videos.is_empty() {
+        return Vec::new();
+    }
+
+    let mut jsonls_by_stem: HashMap<String, usize> = HashMap::new();
+    for (_, _, stem) in &jsonls {
+        *jsonls_by_stem.entry(stem.clone()).or_insert(0) += 1;
+    }
+    let mut video_folders_by_key: HashMap<String, HashSet<String>> = HashMap::new();
+    for (_, folder, _, proxy_base) in &videos {
+        video_folders_by_key
+            .entry(proxy_base.clone())
+            .or_default()
+            .insert(folder.clone());
+    }
+
+    let mut pairs = Vec::with_capacity(videos.len());
+    for (video_url, folder, stem_lower, proxy_base_lower) in &videos {
+        let matched = jsonls
+            .iter()
+            .find(|(_, jf, js)| jf == folder && js == stem_lower)
+            .or_else(|| {
+                (proxy_base_lower != stem_lower)
+                    .then(|| {
+                        jsonls
+                            .iter()
+                            .find(|(_, jf, js)| jf == folder && js == proxy_base_lower)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                let unique_exact = jsonls_by_stem.get(stem_lower).copied() == Some(1)
+                    && video_folders_by_key
+                        .get(proxy_base_lower)
+                        .is_some_and(|folders| folders.len() == 1);
+                if unique_exact {
+                    return jsonls.iter().find(|(_, _, js)| js == stem_lower);
+                }
+                let unique_proxy = proxy_base_lower != stem_lower
+                    && jsonls_by_stem.get(proxy_base_lower).copied() == Some(1)
+                    && video_folders_by_key
+                        .get(proxy_base_lower)
+                        .is_some_and(|folders| folders.len() == 1);
+                unique_proxy
+                    .then(|| jsonls.iter().find(|(_, _, js)| js == proxy_base_lower))
+                    .flatten()
+            });
+
+        if let Some((jsonl_url, _, _)) = matched {
+            pairs.push(JsonlVideoPair {
+                video_url: video_url.clone(),
+                jsonl_url: jsonl_url.clone(),
+            });
+        }
+    }
+    pairs
+}
+
 fn filter_supported_drop_items_impl(urls: &[String], extensions: &[String]) -> Vec<String> {
     let accepted_exts = accepted_drop_extensions(extensions);
     let paired_crm_urls: HashSet<String> = crm_proxy_pairs_impl(urls)
         .into_iter()
         .map(|pair| pair.crm_url)
         .collect();
+    let paired_jsonl_urls: HashSet<String> = jsonl_video_pairs_impl(urls, extensions)
+        .into_iter()
+        .map(|pair| pair.jsonl_url)
+        .collect();
     urls.iter()
         .filter(|url| {
             !is_ignored_system_file_url(url)
                 && (is_supported_drop_item_impl(url, &accepted_exts)
-                    || paired_crm_urls.contains(url.as_str()))
+                    || paired_crm_urls.contains(url.as_str())
+                    || paired_jsonl_urls.contains(url.as_str()))
         })
         .cloned()
         .collect()
@@ -35582,5 +35797,71 @@ mod tests {
         assert_eq!(queue_row(&queue, 1).processing_phase.to_string(), "");
         assert_eq!(queue_row(&queue, 1).optical_progress, 0.0);
         assert_eq!(queue_row(&queue, 2).optical_progress, 1.0);
+    }
+
+    #[test]
+    fn canon_proto_builtin_gyro_sync_policy_skips_autosync_and_stabilize_step() {
+        let mut md = FileMetadata {
+            detected_source: Some("Canon EOS R5 Mark II".into()),
+            keep_video_gyro: true,
+            is_gyroflow_proto: true,
+            has_accurate_timestamps: true,
+            ..Default::default()
+        };
+        assert_eq!(builtin_gyro_sync_policy(&md), BuiltinGyroSyncPolicy::Skip);
+        assert!(!stabilize_step_pending(&md, true, false));
+
+        // GPMD passthrough inside protobuf container has inaccurate timestamps.
+        md.has_accurate_timestamps = false;
+        assert_eq!(builtin_gyro_sync_policy(&md), BuiltinGyroSyncPolicy::NotApplicable);
+        assert!(stabilize_step_pending(&md, true, false));
+
+        // Native Canon CNDM still requires sync until intrinsic timing is activated.
+        md.is_gyroflow_proto = false;
+        assert_eq!(builtin_gyro_sync_policy(&md), BuiltinGyroSyncPolicy::Require);
+        assert!(stabilize_step_pending(&md, true, false));
+    }
+
+    #[test]
+    fn jsonl_video_pairs_and_drop_filter() {
+        let exts = default_exts();
+        let urls = vec![
+            "file:///C:/clips/A.MP4".to_string(),
+            "file:///C:/clips/A.jsonl".to_string(),
+            "file:///C:/clips/B_Proxy.MP4".to_string(),
+            "file:///C:/clips/B.JSONL".to_string(),
+            "file:///C:/videos/C.MOV".to_string(),
+            "file:///C:/gyro/C.jsonl".to_string(),
+            "file:///C:/dir1/D.MP4".to_string(),
+            "file:///C:/dir2/D.MP4".to_string(),
+            "file:///C:/gyro/D.jsonl".to_string(),
+            "file:///C:/misc/unpaired.jsonl".to_string(),
+        ];
+
+        let pairs = jsonl_video_pairs_impl(&urls, &exts);
+        assert_eq!(
+            pairs,
+            vec![
+                JsonlVideoPair {
+                    video_url: "file:///C:/clips/A.MP4".to_string(),
+                    jsonl_url: "file:///C:/clips/A.jsonl".to_string(),
+                },
+                JsonlVideoPair {
+                    video_url: "file:///C:/clips/B_Proxy.MP4".to_string(),
+                    jsonl_url: "file:///C:/clips/B.JSONL".to_string(),
+                },
+                JsonlVideoPair {
+                    video_url: "file:///C:/videos/C.MOV".to_string(),
+                    jsonl_url: "file:///C:/gyro/C.jsonl".to_string(),
+                },
+            ]
+        );
+
+        let filtered = filter_supported_drop_items_impl(&urls, &exts);
+        assert!(filtered.contains(&"file:///C:/clips/A.jsonl".to_string()));
+        assert!(filtered.contains(&"file:///C:/clips/B.JSONL".to_string()));
+        assert!(filtered.contains(&"file:///C:/gyro/C.jsonl".to_string()));
+        assert!(!filtered.contains(&"file:///C:/gyro/D.jsonl".to_string()));
+        assert!(!filtered.contains(&"file:///C:/misc/unpaired.jsonl".to_string()));
     }
 }

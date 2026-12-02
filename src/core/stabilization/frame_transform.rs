@@ -255,17 +255,23 @@ impl FrameTransform {
         // happening to come out as 1.0.
         let is_sony = Self::detected_source_is_sony(file_metadata.detected_source.as_deref());
         let closest = if is_sony {
-            file_metadata
-                .lens_params
-                .get_closest(&((timestamp_ms * 1000.0).round() as i64), 100000) // closest within 100ms
+            file_metadata.lens_params_closest(
+                (timestamp_ms * 1000.0).round() as i64,
+                100000,
+                |v| v.has_readout_scale(),
+            ) // closest within 100ms
         } else {
             None
         };
-        let scale = Self::readout_crop_scale(
-            is_sony,
-            closest.and_then(|v| v.capture_area_size).map(|x| x.1),
-            closest.and_then(|v| v.sensor_size_px).map(|x| x.1),
-        );
+        let scale = if is_sony && closest.is_some_and(|v| v.readout_span_rows.is_some()) {
+            closest.and_then(|v| v.readout_scale()).unwrap_or(1.0)
+        } else {
+            Self::readout_crop_scale(
+                is_sony,
+                closest.and_then(|v| v.capture_area_size).map(|x| x.1),
+                closest.and_then(|v| v.sensor_size_px).map(|x| x.1),
+            )
+        };
 
         if can_invert
             && params.framebuffer_inverted
@@ -685,7 +691,9 @@ impl FrameTransform {
         let file_metadata = gyro.file_metadata.read();
 
         // Undistorting mesh of the frame, empty when it has none (the kernel flags say so, the buffer is then not uploaded)
-        let mesh_data = file_metadata.mesh_correction.kernel_buffer(frame);
+        let mesh_data = file_metadata
+            .mesh_correction
+            .kernel_buffer(frame, params.distortion_model.uses_camera_mesh());
 
         // ----------- Rolling shutter correction -----------
         let frame_readout_time =
@@ -996,7 +1004,10 @@ impl FrameTransform {
         let gyro = params.gyro.read();
         let file_metadata = gyro.file_metadata.read();
 
-        let mesh_correction = file_metadata.mesh_correction.forward_mesh(frame); // distorting mesh, none when the frame has none
+        // Distorting mesh, none when the frame has none or the lens profile describes the corrected picture
+        let mesh_correction = file_metadata
+            .mesh_correction
+            .forward_mesh(frame, params.distortion_model.uses_camera_mesh());
 
         // ----------- Rolling shutter correction -----------
         let frame_readout_time =

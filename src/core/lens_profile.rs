@@ -314,11 +314,13 @@ impl LensProfile {
         self.optimal_fov = None;
 
         self.asymmetrical = cal.asymmetrical;
+        // The model the coefficients came from, which the one picked for the next fit may not be yet
+        self.distortion_model = cal.fitted_model.distortion_model().map(str::to_string);
 
         self.fisheye_params = CameraParams {
             RMS_error: cal.rms,
             camera_matrix: cal.k.row_iter().map(|x| [x[0], x[1], x[2]]).collect(),
-            distortion_coeffs: cal.d.as_slice().to_vec(),
+            distortion_coeffs: cal.d.clone(),
             radial_distortion_limit: None,
         };
 
@@ -327,6 +329,9 @@ impl LensProfile {
             .map(|v| v.date().to_string())
             .unwrap_or_default();
         self.name = self.get_name();
+        // The field limit, where the curve folds, as a loaded profile has it: without it the calibrator's own preview
+        // has no limit for a fit whose curve folds inside the frame
+        self.init();
     }
 
     pub fn get_json_value(&self) -> Result<serde_json::Value, serde_json::error::Error> {

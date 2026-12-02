@@ -1561,6 +1561,11 @@ mod tests {
         validate_lens_kernel(DistortionModel::from_name("sony"));
     }
 
+    #[test]
+    fn generic_polynomial_wgsl_is_well_formed() {
+        validate_lens_kernel(DistortionModel::from_name("generic_polynomial"));
+    }
+
     fn validate_lens_kernel(model: DistortionModel) {
         validate_kernel_variant(model, "f32", true, false);
     }

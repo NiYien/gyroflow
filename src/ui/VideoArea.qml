@@ -805,7 +805,7 @@ Item {
         return dot >= 0 ? filename.substring(dot + 1) : "";
     }
     function isVideoOrProjectFile(url: url): bool {
-        const videoFirstExtensions = ["mp4", "mov", "mts", "m2ts", "mxf", "insv", "braw", "r3d", "nev", "crm", "gyroflow"];
+        const videoFirstExtensions = ["mp4", "mov", "mts", "m2ts", "mxf", "insv", "braw", "r3d", "nev", "crm", "dng", "gyroflow"];
         return videoFirstExtensions.indexOf(fileExtension(url)) >= 0;
     }
     // NOTE: this returns true for `*_mix.bin` as well, because it *is* motion data.
@@ -956,6 +956,41 @@ Item {
             return;
         }
         if (urls.length < 1) return;
+
+        let pairedJsonlByVideo = {};
+        let pairedJsonlUrls = {};
+        try {
+            const jsonlPairs = JSON.parse(render_queue.jsonl_video_pairs(
+                JSON.stringify(urls.map(u => u.toString())),
+                JSON.stringify(fileDialog.extensions)
+            ));
+            for (const pair of jsonlPairs) {
+                pairedJsonlByVideo[pair.video_url] = pair.jsonl_url;
+                pairedJsonlUrls[pair.jsonl_url] = true;
+            }
+        } catch (e) {
+            console.log("jsonl_video_pairs failed:", e);
+        }
+        const nonJsonlUrls = urls.filter(u => fileExtension(u) !== "jsonl");
+        if (nonJsonlUrls.length === 1) {
+            const singleUrl = nonJsonlUrls[0];
+            if (render_queue.is_gyro_mix_file(singleUrl.toString())) {
+                render_queue.add_gyro_file(singleUrl.toString());
+                root.promotePreviewToQueue();
+                return;
+            }
+            if (window.motionData && isSingleMotionDataFile(singleUrl)) {
+                window.motionData.loadFile(singleUrl);
+                return;
+            }
+            root.loadFile(singleUrl, skip_detection, 0, pairedJsonlByVideo[singleUrl.toString()] || "", droppedPairedGyroflow);
+            return;
+        }
+        if (nonJsonlUrls.length > 1) {
+            urls = urls.filter(u => fileExtension(u) !== "jsonl" || pairedJsonlUrls[u.toString()]);
+        } else if (nonJsonlUrls.length === 0) {
+            return;
+        }
 
         // If no renderable video remains and this is only .gyroflow data,
         // preserve legacy behavior: load the first one in the main area.
@@ -1551,7 +1586,22 @@ Item {
                             // dropping a single frame.
                             const it = items[0];
                             const loadUrl = (it.is_sequence && it.first_frame_url) ? it.first_frame_url : it.url;
-                            root.loadFile(loadUrl, false);
+                            let pairedJsonl = "";
+                            try {
+                                const folderJsonls = JSON.parse(render_queue.list_jsonl_files_in_folder(folderUrls[0].toString()));
+                                if (folderJsonls.length > 0) {
+                                    const jsonlPairs = JSON.parse(render_queue.jsonl_video_pairs(
+                                        JSON.stringify([loadUrl.toString()].concat(folderJsonls)),
+                                        JSON.stringify(fileDialog.extensions)
+                                    ));
+                                    if (jsonlPairs.length > 0) {
+                                        pairedJsonl = jsonlPairs[0].jsonl_url || "";
+                                    }
+                                }
+                            } catch (e) {
+                                console.log("list_jsonl_files_in_folder failed:", e);
+                            }
+                            root.loadFile(loadUrl, false, 0, pairedJsonl);
                             console.log("[main_drop:dispatch] folder=1 items=1 target=main");
                             return;
                         }

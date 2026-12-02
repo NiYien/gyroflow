@@ -2264,6 +2264,46 @@ Do you want to submit your profile?</source>
         <source>ms</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Distortion model</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The distortion model the lens profile is fitted to. Switching it fits the patterns already found again, without analyzing the video again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Fisheye model (Kannala-Brandt). Right for action cameras, drones and any wide lens.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pinhole with radial and tangential distortion. For rectilinear lenses with little distortion: it can&apos;t describe anything 90° or more from the center.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Fisheye model with both odd and even powers of the angle, for lenses the fisheye model doesn&apos;t fit well. Always calibrated with Gyroflow&apos;s method.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Calibration method</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Switching it fits the patterns already found again, without analyzing the video again.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OpenCV&apos;s own calibration of the model, on random sets of frames. Its fisheye calibration can&apos;t take a lens that sees more than 180°, and often fails close to it.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Gyroflow&apos;s own calibration, on all frames at once. With a fisheye model it also calibrates lenses that see more than 180°, and it leaves out frames that don&apos;t agree with the rest, like ones bent by the rolling shutter of a fast move.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OpenCV has no generic polynomial model, so it&apos;s calibrated with Gyroflow&apos;s method.</source>
+        <translation type="unfinished"></translation>
+    </message>
 </context>
 <context>
     <name>LensGroupConfig</name>
@@ -3509,6 +3549,26 @@ Reopen CapCut before using the effect.</source>
     <message>
         <location filename="../../src/ui/RenderQueue.qml" line="3205"/>
         <source>Close Gyroflow</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OpenCV fisheye</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OpenCV standard</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Generic polynomial</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OpenCV</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Gyroflow</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

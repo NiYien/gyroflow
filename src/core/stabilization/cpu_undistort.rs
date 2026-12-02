@@ -1624,17 +1624,21 @@ mod niyien_tests {
         }
     }
 
-    fn sensor_params() -> ComputeParams {
+    fn sensor_params_for_model(distortion_model: &str, coeffs: &[f64]) -> ComputeParams {
         let manager = crate::StabilizationManager::default();
         manager.init_from_video_data(1000.0, 30.0, 30, (1920, 1080));
         manager.set_size(1920, 1080); manager.set_output_size(1920, 1080);
         manager.lens.write().load_from_json_value(&serde_json::json!({
-            "calib_dimension": {"w":1920,"h":1080}, "distortion_model":"opencv_standard",
-            "fisheye_params": {"camera_matrix":[[1000.0,0.0,960.0],[0.0,730.0,540.0],[0.0,0.0,1.0]], "distortion_coeffs":[-0.08,0.012,0.001,-0.0007]}
+            "calib_dimension": {"w":1920,"h":1080}, "distortion_model": distortion_model,
+            "fisheye_params": {"camera_matrix":[[1000.0,0.0,960.0],[0.0,730.0,540.0],[0.0,0.0,1.0]], "distortion_coeffs": coeffs}
         }));
         let mut params = crate::synchronization::optical_analysis::measurement_params(&manager);
         params.frame_readout_time = 12.0;
         params
+    }
+
+    fn sensor_params() -> ComputeParams {
+        sensor_params_for_model("opencv_standard", &[-0.08, 0.012, 0.001, -0.0007])
     }
 
     fn shifted_mesh() -> Vec<f64> {
@@ -1654,7 +1658,7 @@ mod niyien_tests {
     #[test]
     fn prepared_sensor_uses_original_digital_mesh_and_recorded_path_once() {
         use crate::gyro_source::{CameraStabData, splines::CatmullRom};
-        let mut params = sensor_params();
+        let mut params = sensor_params_for_model("generic_polynomial", &[1.0, -0.02, 0.005]);
         params.digital_lens = Some(DistortionModel::from_name("digital_stretch"));
         params.digital_lens_params = Some(vec![1.05, 0.95]);
         params.light_refraction_coefficient = 1.33;
