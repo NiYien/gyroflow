@@ -56,6 +56,10 @@ pub type TimeVec = BTreeMap<i64, Vector3<f64>>; // key is timestamp_us
 const SENSEFLOW_NIYIEN_INIT_QUAT_WINDOW_MS: f64 = 1200.0;
 const SENSEFLOW_NIYIEN_RAD2DEG: f32 = 57.295_78;
 
+fn is_gyroflow_proto_parser_name(parser_name: &str) -> bool {
+    matches!(parser_name, "GyroflowProtobuf" | "NiYienTelemetry")
+}
+
 fn sidecar_jsonl_cache_tag(native_path: &str) -> String {
     let path = std::path::Path::new(native_path);
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -951,7 +955,7 @@ impl GyroSource {
 
         let camera_identifier =
             CameraIdentifier::from_telemetry_parser(&input, size.0, size.1, fps).ok();
-        let is_gyroflow_proto = input.parser_name() == "GyroflowProtobuf";
+        let is_gyroflow_proto = is_gyroflow_proto_parser_name(input.parser_name());
         let crm_proxy_scale = if is_gyroflow_proto { None } else { canon::cmt_proxy_scale(&input, size) };
         if let Some((pixel_scale, readout_scale)) = crm_proxy_scale {
             log::info!(target: "video.load", "Canon CMT proxy: size={size:?} pixel_scale={pixel_scale:.6} readout_canvas_scale={readout_scale:.6}");

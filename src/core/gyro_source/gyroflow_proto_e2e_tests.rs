@@ -531,3 +531,469 @@ fn parse_telemetry_file_cache_invalidates_when_sibling_jsonl_appears() {
     assert_eq!(md.detected_source.as_deref(), Some("Canon EOS R5 Mark II"));
     assert!(!md.camera_stab_data.is_empty());
 }
+
+#[test]
+fn niyien_telemetry_parser_name_enables_proto_contract() {
+    assert!(is_gyroflow_proto_parser_name("GyroflowProtobuf"));
+    assert!(is_gyroflow_proto_parser_name("NiYienTelemetry"));
+    assert!(!is_gyroflow_proto_parser_name("Panasonic"));
+    assert!(!is_gyroflow_proto_parser_name("Sony"));
+    assert!(!is_gyroflow_proto_parser_name("Canon"));
+}
+
+fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn pb_key(out: &mut Vec<u8>, field: u32, wire_type: u32) {
+    pb_varint(out, ((field as u64) << 3) | wire_type as u64);
+}
+
+fn pb_u32(out: &mut Vec<u8>, field: u32, v: u32) {
+    pb_key(out, field, 0);
+    pb_varint(out, v as u64);
+}
+
+fn pb_f32(out: &mut Vec<u8>, field: u32, v: f32) {
+    pb_key(out, field, 5);
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn pb_f64(out: &mut Vec<u8>, field: u32, v: f64) {
+    pb_key(out, field, 1);
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn pb_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+    pb_key(out, field, 2);
+    pb_varint(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+fn pb_packed_f32(out: &mut Vec<u8>, field: u32, vals: &[f32]) {
+    let mut raw = Vec::with_capacity(vals.len() * 4);
+    for v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    pb_bytes(out, field, &raw);
+}
+
+fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_full_box(kind: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.push(version);
+    body.extend_from_slice(&flags.to_be_bytes()[1..4]);
+    body.extend_from_slice(payload);
+    mp4_box(kind, &body)
+}
+
+fn build_synthetic_nyg1_mp4(with_ois: bool) -> Vec<u8> {
+    let nonce: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+    let frame_period_us = 1_000_000.0 / (30_000.0 / 1001.0);
+    let mut samples = Vec::new();
+
+    for fidx in 0..4u32 {
+        let mut msg = Vec::new();
+        pb_bytes(&mut msg, 7, b"NiYienGyr1");
+        pb_u32(&mut msg, 8, 1);
+
+        if fidx == 0 {
+            let mut cam = Vec::new();
+            pb_bytes(&mut cam, 11, b"Panasonic");
+            pb_bytes(&mut cam, 12, b"DC-S5");
+            pb_bytes(&mut cam, 13, b"2.90");
+            pb_bytes(&mut cam, 14, b"Panasonic");
+            pb_bytes(&mut cam, 15, b"LUMIX S 20-60/F3.5-5.6");
+            pb_u32(&mut cam, 16, 5933);
+            pb_u32(&mut cam, 17, 5933);
+            pb_u32(&mut cam, 18, 6000);
+            pb_u32(&mut cam, 19, 4000);
+            pb_bytes(&mut cam, 21, b"XYZ");
+            pb_bytes(&mut cam, 22, br#"{"source":"CamCore nyg1 v1.0 VCL"}"#);
+
+            let mut clip = Vec::new();
+            pb_u32(&mut clip, 21, 3328);
+            pb_u32(&mut clip, 22, 2496);
+            pb_f64(&mut clip, 23, frame_period_us * 4.0);
+            pb_f32(&mut clip, 24, 30_000.0 / 1001.0);
+            pb_f32(&mut clip, 25, 30_000.0 / 1001.0);
+            pb_f32(&mut clip, 26, 30_000.0 / 1001.0);
+            pb_u32(&mut clip, 28, 500);
+            pb_f32(&mut clip, 30, 4.0 / 3.0);
+            pb_f64(&mut clip, 31, 44_000.0);
+
+            let mut hdr = Vec::new();
+            pb_bytes(&mut hdr, 3, &cam);
+            pb_bytes(&mut hdr, 4, &clip);
+            pb_bytes(&mut msg, 9, &hdr);
+        }
+
+        let start_us = fidx as f64 * frame_period_us;
+        let mut fr = Vec::new();
+        pb_f64(&mut fr, 31, start_us);
+        pb_f64(&mut fr, 32, start_us + 44_000.0);
+        pb_u32(&mut fr, 33, fidx + 1);
+        pb_u32(&mut fr, 34, 640);
+        pb_f64(&mut fr, 35, 10_000.0);
+        pb_f32(&mut fr, 40, 0.0);
+        pb_f32(&mut fr, 41, 0.0);
+        pb_f32(&mut fr, 42, 6000.0);
+        pb_f32(&mut fr, 43, 4000.0);
+
+        let mut lens = Vec::new();
+        pb_packed_f32(&mut lens, 5, &[2241.0, 0.0, 1664.0, 0.0, 1680.75, 1248.0, 0.0, 0.0, 1.0]);
+        pb_f32(&mut lens, 6, 24.0);
+        pb_f32(&mut lens, 7, 4.0);
+        pb_bytes(&mut fr, 44, &lens);
+
+        for s in 0..4u32 {
+            let ts = start_us + (s as f64 + 1.0) * 2_000.0;
+            let mut imu = Vec::new();
+            pb_f64(&mut imu, 3, ts);
+            pb_f32(&mut imu, 4, 8.0 + fidx as f32 + s as f32);
+            pb_f32(&mut imu, 5, -3.0);
+            pb_f32(&mut imu, 6, 2.0);
+            pb_f32(&mut imu, 7, 0.0);
+            pb_f32(&mut imu, 8, 0.0);
+            pb_f32(&mut imu, 9, 9.81);
+            pb_bytes(&mut fr, 45, &imu);
+
+            if with_ois {
+                let mut ois = Vec::new();
+                pb_f64(&mut ois, 3, ts);
+                pb_f32(&mut ois, 4, 12_000.0);
+                pb_f32(&mut ois, 5, -8_500.0);
+                pb_bytes(&mut fr, 46, &ois);
+            }
+
+            let mut ibis = Vec::new();
+            pb_f64(&mut ibis, 3, ts);
+            pb_f32(&mut ibis, 4, 150_000.0 + fidx as f32 * 5_000.0);
+            pb_f32(&mut ibis, 5, -90_000.0);
+            pb_f32(&mut ibis, 6, 0.35);
+            pb_bytes(&mut fr, 47, &ibis);
+        }
+
+        pb_bytes(&mut msg, 10, &fr);
+
+        telemetry_parser::niyien::nyg1_xor_keystream(&mut msg, &nonce, fidx);
+        let mut pkt = Vec::with_capacity(16 + msg.len());
+        pkt.extend_from_slice(b"NYG1");
+        pkt.extend_from_slice(&fidx.to_le_bytes());
+        pkt.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+        pkt.extend_from_slice(&msg);
+        let crc = crc32fast::hash(&pkt);
+        pkt.extend_from_slice(&crc.to_le_bytes());
+        samples.push(pkt);
+    }
+
+    let mut id_mat = [0u8; 36];
+    id_mat[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    id_mat[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    id_mat[32..36].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+
+    let ftyp = mp4_box(b"ftyp", b"pana\0\0\x02\0panamp41");
+    let build_moov = |chunk_offset: u64| -> Vec<u8> {
+        let mut mvhd = Vec::new();
+        mvhd.extend_from_slice(&0u32.to_be_bytes());
+        mvhd.extend_from_slice(&0u32.to_be_bytes());
+        mvhd.extend_from_slice(&90_000u32.to_be_bytes());
+        mvhd.extend_from_slice(&(samples.len() as u32 * 3003).to_be_bytes());
+        mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd.extend_from_slice(&0x0100u16.to_be_bytes());
+        mvhd.extend_from_slice(&[0u8; 10]);
+        mvhd.extend_from_slice(&id_mat);
+        mvhd.extend_from_slice(&[0u8; 24]);
+        mvhd.extend_from_slice(&2u32.to_be_bytes());
+
+        let mut tkhd = Vec::new();
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&1u32.to_be_bytes());
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&(samples.len() as u32 * 3003).to_be_bytes());
+        tkhd.extend_from_slice(&[0u8; 16]);
+        tkhd.extend_from_slice(&id_mat);
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut mdhd = Vec::new();
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&90_000u32.to_be_bytes());
+        mdhd.extend_from_slice(&(samples.len() as u32 * 3003).to_be_bytes());
+        mdhd.extend_from_slice(&0x55c4u16.to_be_bytes());
+        mdhd.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut hdlr = Vec::new();
+        hdlr.extend_from_slice(&0u32.to_be_bytes());
+        hdlr.extend_from_slice(b"meta");
+        hdlr.extend_from_slice(&[0u8; 12]);
+        hdlr.extend_from_slice(b"NiYienTelemetry\0");
+
+        let url_box = mp4_full_box(b"url ", 0, 1, &[]);
+        let mut dref = Vec::new();
+        dref.extend_from_slice(&1u32.to_be_bytes());
+        dref.extend_from_slice(&url_box);
+        let dinf = mp4_box(b"dinf", &mp4_full_box(b"dref", 0, 0, &dref));
+
+        let mut nykh_body = Vec::with_capacity(16);
+        let nykh_flags: u16 = if with_ois { 0x000F } else { 0x000B };
+        nykh_body.extend_from_slice(&1u16.to_be_bytes());
+        nykh_body.extend_from_slice(&nykh_flags.to_be_bytes());
+        nykh_body.extend_from_slice(&500u16.to_be_bytes());
+        nykh_body.extend_from_slice(&0u16.to_be_bytes());
+        nykh_body.extend_from_slice(&nonce);
+
+        let mut nyg1_body = vec![0u8; 8];
+        nyg1_body[6..8].copy_from_slice(&1u16.to_be_bytes());
+        nyg1_body.extend_from_slice(&mp4_box(b"nykh", &nykh_body));
+
+        let mut stsd = Vec::new();
+        stsd.extend_from_slice(&1u32.to_be_bytes());
+        stsd.extend_from_slice(&mp4_box(b"nyg1", &nyg1_body));
+
+        let mut stts = Vec::new();
+        stts.extend_from_slice(&1u32.to_be_bytes());
+        stts.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        stts.extend_from_slice(&3003u32.to_be_bytes());
+
+        let mut stsc = Vec::new();
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        stsc.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+
+        let mut stsz = Vec::new();
+        stsz.extend_from_slice(&0u32.to_be_bytes());
+        stsz.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        for s in &samples {
+            stsz.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        }
+
+        let mut co64 = Vec::new();
+        co64.extend_from_slice(&1u32.to_be_bytes());
+        co64.extend_from_slice(&chunk_offset.to_be_bytes());
+
+        let mut stbl = Vec::new();
+        stbl.extend_from_slice(&mp4_full_box(b"stsd", 0, 0, &stsd));
+        stbl.extend_from_slice(&mp4_full_box(b"stts", 0, 0, &stts));
+        stbl.extend_from_slice(&mp4_full_box(b"stsc", 0, 0, &stsc));
+        stbl.extend_from_slice(&mp4_full_box(b"stsz", 0, 0, &stsz));
+        stbl.extend_from_slice(&mp4_full_box(b"co64", 0, 0, &co64));
+
+        let mut minf = mp4_full_box(b"nmhd", 0, 0, &[]);
+        minf.extend_from_slice(&dinf);
+        minf.extend_from_slice(&mp4_box(b"stbl", &stbl));
+
+        let mut mdia = mp4_full_box(b"mdhd", 0, 0, &mdhd);
+        mdia.extend_from_slice(&mp4_full_box(b"hdlr", 0, 0, &hdlr));
+        mdia.extend_from_slice(&mp4_box(b"minf", &minf));
+
+        let mut trak = mp4_full_box(b"tkhd", 0, 3, &tkhd);
+        trak.extend_from_slice(&mp4_box(b"mdia", &mdia));
+
+        let mut moov = mp4_full_box(b"mvhd", 0, 0, &mvhd);
+        moov.extend_from_slice(&mp4_box(b"trak", &trak));
+        mp4_box(b"moov", &moov)
+    };
+
+    let moov_len = build_moov(0).len();
+    let mdat_data_start = (ftyp.len() + moov_len + 8) as u64;
+    let mut mdat_body = Vec::new();
+    for s in &samples {
+        mdat_body.extend_from_slice(s);
+    }
+
+    let mut mp4 = Vec::new();
+    mp4.extend_from_slice(&ftyp);
+    mp4.extend_from_slice(&build_moov(mdat_data_start));
+    mp4.extend_from_slice(&mp4_box(b"mdat", &mdat_body));
+    mp4
+}
+
+#[test]
+fn niyien_nyg1_camera_mp4_e2e_loads_imu_ibis_ois_and_readout() {
+    let fps = 30_000.0 / 1001.0;
+
+    // 1. Self-contained synthetic nyg1/nykh MP4 round-trip (always runs, including CI).
+    for (label, with_ois) in [("synthetic_nyg1_ibis.mp4", false), ("synthetic_nyg1_ibis_ois.mp4", true)] {
+        let bytes = build_synthetic_nyg1_mp4(with_ois);
+        let len = bytes.len();
+        let md = GyroSource::parse_telemetry_file(
+            &mut Cursor::new(bytes),
+            len,
+            label,
+            &FileLoadOptions::default(),
+            (3328, 2496),
+            fps,
+            |_| {},
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_or_else(|e| panic!("failed to parse {label}: {e:?}"));
+
+        assert!(md.is_gyroflow_proto, "{label}: expected is_gyroflow_proto=true");
+        assert!(md.keep_video_gyro, "{label}: expected keep_video_gyro=true");
+        assert!(md.has_accurate_timestamps, "{label}: expected accurate timestamps");
+        assert_eq!(md.detected_source.as_deref(), Some("Panasonic DC-S5"));
+        assert!((md.frame_readout_time.unwrap_or_default() - 44.0).abs() < 1e-6);
+        assert_eq!(md.raw_imu.len(), 16, "{label}: expected 16 IMU samples");
+        assert!(!md.lens_params.is_empty(), "{label}: expected lens_params");
+        assert!(!md.per_frame_time_offsets.is_empty(), "{label}: expected per_frame_time_offsets");
+        assert!(!md.camera_stab_data.is_empty(), "{label}: expected IBIS camera_stab_data");
+        assert!(md.has_camera_view_compensation(), "{label}: expected camera_view compensation");
+        let has_ois = md.camera_stab_data.iter().any(|s| !s.ois_spline.points().is_empty());
+        assert_eq!(has_ois, with_ois, "{label}: OIS spline presence mismatch");
+        let cam_id = md.camera_identifier.as_ref().expect("camera_identifier");
+        assert_eq!(cam_id.brand, "Panasonic");
+        assert_eq!(cam_id.model, "DC-S5");
+    }
+
+    // 2. When the sibling telemetry-parser golden fixtures exist locally, also verify them verbatim.
+    let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../telemetry-parser/tests/fixtures");
+    for (filename, expect_ois) in [
+        ("nyg1_dcs5_ibis.mp4", false),
+        ("nyg1_dcs5_ibis_ois.mp4", true),
+    ] {
+        let path = fixtures_dir.join(filename);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()));
+        let len = bytes.len();
+
+        let md = GyroSource::parse_telemetry_file(
+            &mut Cursor::new(bytes),
+            len,
+            &path,
+            &FileLoadOptions::default(),
+            (3328, 2496),
+            fps,
+            |_| {},
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_or_else(|e| panic!("failed to parse {}: {e:?}", path.display()));
+
+        assert!(md.is_gyroflow_proto, "{filename}: expected is_gyroflow_proto=true");
+        assert!(md.keep_video_gyro, "{filename}: expected keep_video_gyro=true");
+        assert!(md.has_accurate_timestamps, "{filename}: expected accurate timestamps");
+        assert_eq!(md.detected_source.as_deref(), Some("Panasonic DC-S5"));
+        assert!((md.frame_readout_time.unwrap_or_default() - 44.0).abs() < 1e-6);
+        assert!(md.raw_imu.len() >= 600, "{filename}: expected >=600 IMU samples, got {}", md.raw_imu.len());
+        assert!(!md.lens_params.is_empty(), "{filename}: expected lens_params");
+        assert!(!md.per_frame_time_offsets.is_empty(), "{filename}: expected per_frame_time_offsets");
+        assert!(!md.camera_stab_data.is_empty(), "{filename}: expected IBIS camera_stab_data");
+        assert!(md.has_camera_view_compensation(), "{filename}: expected camera_view compensation");
+        let has_ois = md.camera_stab_data.iter().any(|s| !s.ois_spline.points().is_empty());
+        assert_eq!(has_ois, expect_ois, "{filename}: OIS spline presence mismatch");
+
+        let cam_id = md.camera_identifier.as_ref().expect("camera_identifier");
+        assert_eq!(cam_id.brand, "Panasonic");
+        assert_eq!(cam_id.model, "DC-S5");
+    }
+}
+
+#[test]
+#[ignore = "requires NIYIEN_REAL_MP4_DIR and telemetry-parser with niyien nyg1 decoder"]
+fn real_hardware_nyg1_mp4_gyroflow_core_e2e() {
+    let dir = std::env::var("NIYIEN_REAL_MP4_DIR")
+        .expect("set NIYIEN_REAL_MP4_DIR to directory containing real camera nyg1 MP4 files");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("failed to read dir {dir}: {e}"))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov"))
+        })
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no MP4/MOV files found in {dir}");
+
+    for path in &files {
+        let size = std::fs::metadata(path).unwrap().len() as usize;
+        let mut f = std::fs::File::open(path).unwrap();
+        let vmd = telemetry_parser::util::get_video_metadata(&mut f, size).unwrap();
+        assert!(vmd.width > 0 && vmd.height > 0 && vmd.fps > 0.0);
+
+        let url = crate::filesystem::path_to_url(&path.to_string_lossy());
+        let md = GyroSource::parse_telemetry_file(
+            &mut f,
+            size,
+            &url,
+            &FileLoadOptions::default(),
+            (vmd.width, vmd.height),
+            vmd.fps,
+            |_| {},
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_or_else(|e| panic!("gyroflow-core parse_telemetry_file failed on {}: {e:?}", path.display()));
+
+        assert!(md.is_gyroflow_proto, "expected is_gyroflow_proto=true");
+        assert!(md.keep_video_gyro, "expected keep_video_gyro=true");
+        assert!(md.has_accurate_timestamps, "expected accurate timestamps");
+        assert!(!md.raw_imu.is_empty(), "expected non-empty raw_imu");
+        assert!(!md.per_frame_time_offsets.is_empty(), "expected per_frame_time_offsets");
+        assert!(!md.lens_params.is_empty(), "expected lens_params");
+
+        let ibis_splines = md.camera_stab_data.iter().filter(|s| !s.ibis_spline.points().is_empty()).count();
+        let ois_splines = md.camera_stab_data.iter().filter(|s| !s.ois_spline.points().is_empty()).count();
+
+        let mgr = StabilizationManager::default();
+        let frame_count = (vmd.duration_s * vmd.fps).round().max(1.0) as usize;
+        mgr.init_from_video_data(vmd.duration_s * 1000.0, vmd.fps, frame_count, (vmd.width, vmd.height));
+        {
+            let mut f2 = std::fs::File::open(path).unwrap();
+            mgr.load_gyro_data(
+                &mut f2,
+                size,
+                &url,
+                true,
+                &FileLoadOptions::default(),
+                |_| {},
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap_or_else(|e| panic!("StabilizationManager::load_gyro_data failed: {e:?}"));
+        }
+        let integrated_quats = {
+            let gyro = mgr.gyro.read();
+            gyro.quaternions.len()
+        };
+        assert!(integrated_quats > 0, "expected integrated quaternions from real hardware IMU");
+
+        println!(
+            "[REAL_HARDWARE_GYROFLOW_CORE] {} video={}x{}@{:.3}fps dur={:.3}s detected={:?} cam_id={:?} readout_ms={:?} raw_imu={} quats={} lens_params={} time_offsets={} stab_frames={} (ibis={}, ois={}) camera_view={} verdict={:?}",
+            path.display(),
+            vmd.width,
+            vmd.height,
+            vmd.fps,
+            vmd.duration_s,
+            md.detected_source,
+            md.camera_identifier.as_ref().map(|c| format!("{} {} ({})", c.brand, c.model, c.lens_info)),
+            md.frame_readout_time,
+            md.raw_imu.len(),
+            integrated_quats,
+            md.lens_params.len(),
+            md.per_frame_time_offsets.len(),
+            md.camera_stab_data.len(),
+            ibis_splines,
+            ois_splines,
+            md.has_camera_view_compensation(),
+            md.additional_data.get("stabilization_verdict"),
+        );
+    }
+}
