@@ -39,6 +39,7 @@ clone_trait_object!(SmoothingAlgorithm);
 
 struct Algs(Vec<Box<dyn SmoothingAlgorithm>>);
 // Append to preserve the existing method indices saved by the UI and plugins.
+pub const DEFAULT_ID: usize = 1;
 pub const OPTIMAL_ID: usize = 4;
 impl Default for Algs {
     fn default() -> Self {
@@ -149,7 +150,7 @@ impl Smoothing {
 
     pub fn method_zoom_limit(&self) -> Option<f64> {
         match self.current_id {
-            1 => Some(180.0),
+            DEFAULT_ID => Some(180.0),
             OPTIMAL_ID => Some(crate::StabilizationParams::optimal_max_zoom(self.current().get_parameter("smoothness"))),
             _ => None,
         }

@@ -7816,7 +7816,7 @@ impl RenderQueue {
     ) {
         let method = match params.get("smoothing_method") {
             Some(name) => match name.as_str() {
-                Some("Default") => Some(1),
+                Some("Default") => Some(core::smoothing::DEFAULT_ID),
                 Some("Optimal path") => Some(core::smoothing::OPTIMAL_ID),
                 _ => return,
             },
@@ -7829,27 +7829,48 @@ impl RenderQueue {
             },
             None => None,
         };
+        let enabling_horizon = method.is_none()
+            && params
+                .get("horizon_lock_amount")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|amount| amount > 1e-6);
         for &job_id in job_ids {
             let mut export_settings = None;
             if let Some(job) = self.jobs.get_mut(&job_id) {
-                if (method.is_some() || readout_override.is_some()) && (job.pending_reset_requeue
+                let is_busy = job.pending_reset_requeue
                     || self.queue.borrow()[job.queue_index].status == JobStatus::Rendering
-                    || job.stab.as_ref().is_some_and(|stab| stab.in_flight_count.load(SeqCst) > 0)) {
+                    || job.stab.as_ref().is_some_and(|stab| stab.in_flight_count.load(SeqCst) > 0);
+                if (method.is_some() || readout_override.is_some()) && is_busy {
                     continue;
                 }
                 if let Some(ms) = readout_override {
                     job.frame_readout_time_override = Some(ms);
                 }
                 let mut edits = params.clone();
+                let mut effective_method = method;
                 if let Some(stab) = &job.stab {
-                    if let Some(id) = method {
+                    if effective_method.is_none() && enabling_horizon && !is_busy {
+                        let smooth = stab.smoothing.read();
+                        if smooth.current_id() == core::smoothing::OPTIMAL_ID
+                            && !smooth.horizon_lock.lock_enabled
+                        {
+                            effective_method = Some(core::smoothing::DEFAULT_ID);
+                            edits["smoothing_method"] = serde_json::json!("Default");
+                        }
+                    }
+                    if let Some(id) = effective_method {
                         stab.set_smoothing_method(id);
                         stab.reset_smoothing_max_zoom();
                         edits["smoothing_params"] = stab.smoothing.read().project_parameters();
                     }
                     apply_batch_params_to_stab(stab, params);
+                    if effective_method.is_some() && params.get("smoothness").is_some() {
+                        edits["smoothing_params"] = stab.smoothing.read().project_parameters();
+                    }
                     let current = stab.params.read();
-                    if method.is_some() || (params.get("smoothness").is_some() && current.max_zoom_linked) {
+                    if effective_method.is_some()
+                        || (params.get("smoothness").is_some() && current.max_zoom_linked)
+                    {
                         edits["max_zoom"] = serde_json::json!(current.max_zoom);
                     }
                     export_settings = Some(job.render_options.settings_string(current.get_scaled_fps()));
@@ -7859,7 +7880,24 @@ impl RenderQueue {
                         deref_project_file_reference(data_str);
                     }
                     if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(data_str) {
-                        if let Some(id) = method.filter(|_| job.stab.is_none()) {
+                        if effective_method.is_none() && enabling_horizon && job.stab.is_none() && !is_busy {
+                            let is_optimal_without_horizon = data
+                                .get("stabilization")
+                                .and_then(|s| s.as_object())
+                                .is_some_and(|stab| {
+                                    stab.get("method").and_then(|m| m.as_str()) == Some("Optimal path")
+                                        && stab
+                                            .get("horizon_lock_amount")
+                                            .and_then(|v| v.as_f64())
+                                            .unwrap_or(0.0)
+                                            <= 1e-6
+                                });
+                            if is_optimal_without_horizon {
+                                effective_method = Some(core::smoothing::DEFAULT_ID);
+                                edits["smoothing_method"] = serde_json::json!("Default");
+                            }
+                        }
+                        if let Some(id) = effective_method.filter(|_| job.stab.is_none()) {
                             if !data["stabilization"].is_object() { continue; }
                             select_saved_smoothing_method(&data["stabilization"], id, &mut edits);
                         }
@@ -7867,14 +7905,14 @@ impl RenderQueue {
                         *data_str = serde_json::to_string(&data).unwrap_or_default();
                     }
                 }
-                if method.is_some() && edits.get("smoothing_params").is_none() { continue; }
+                if effective_method.is_some() && edits.get("smoothing_params").is_none() { continue; }
                 if writeback_enabled {
                     let entry = self
                         .pending_writeback
                         .entry(job_id)
                         .or_insert_with(|| serde_json::json!({}));
                     if let (Some(obj), Some(new_params)) = (entry.as_object_mut(), edits.as_object()) {
-                        if method.is_some() {
+                        if effective_method.is_some() {
                             obj.remove("smoothness");
                         }
                         for (k, v) in new_params {
@@ -27874,6 +27912,85 @@ mod tests {
         assert_eq!(live.smoothing.read().current().get_parameter("smoothness"), 0.3);
         assert_eq!(queue.pending_writeback[&1]["max_zoom"], 180.0);
         assert_eq!(queue.pending_writeback[&2]["smoothing_method"], "Optimal path");
+    }
+
+    #[test]
+    fn batch_horizon_lock_switches_optimal_jobs_to_default_without_reverting_explicit_overrides() {
+        let mut queue = queue_with_eta_job(JobStatus::Queued);
+        let live = queue.jobs[&1].stab.as_ref().unwrap().clone();
+        assert_eq!(live.smoothing.read().current_id(), core::smoothing::OPTIMAL_ID);
+
+        let mut optimal_project: serde_json::Value =
+            serde_json::from_str(&full_project_json(0.5, serde_json::json!({"45000": 8.5}))).unwrap();
+        optimal_project["stabilization"]["method"] = serde_json::json!("Optimal path");
+        optimal_project["stabilization"]["max_zoom"] = serde_json::json!(120.0);
+        optimal_project["stabilization"]["horizon_lock_amount"] = serde_json::json!(0.0);
+        let optimal_str = optimal_project.to_string();
+        queue.jobs.get_mut(&1).unwrap().project_data = Some(optimal_str.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = filesystem::path_to_url(&dir.path().join("optimal.gyroflow").to_string_lossy());
+        filesystem::write(&url, optimal_str.as_bytes()).unwrap();
+        let reference = serde_json::json!({"project_file": url}).to_string();
+
+        let mut plain_project = optimal_project.clone();
+        plain_project["stabilization"]["method"] = serde_json::json!("Plain 3D");
+        plain_project["stabilization"]["max_zoom"] = serde_json::json!(140.0);
+
+        for (id, data) in [(2, reference), (3, plain_project.to_string())] {
+            let mut job = queue_with_writeback_job(Some(data)).jobs.remove(&1).unwrap();
+            job.queue_index = queue.queue.borrow().row_count() as usize;
+            queue.queue.borrow_mut().push(RenderQueueItem { job_id: id, status: JobStatus::Finished, ..Default::default() });
+            queue.jobs.insert(id, job);
+        }
+
+        // Enabling horizon lock switches Optimal path jobs (live and saved) to Default with 180% zoom budget,
+        // while leaving non-Optimal jobs untouched.
+        queue.batch_update_params_inner(&[1, 2, 3], &serde_json::json!({"horizon_lock_amount": 100.0}), true);
+        assert_eq!(live.smoothing.read().current_id(), core::smoothing::DEFAULT_ID);
+        assert_eq!(live.params.read().max_zoom, Some(180.0));
+        assert!(!live.params.read().max_zoom_linked);
+        assert!(live.smoothing.read().horizon_lock.lock_enabled);
+        for id in [1, 2] {
+            let display: serde_json::Value = serde_json::from_str(&queue.get_job_display_params(id).to_string()).unwrap();
+            assert_eq!(display["smoothing_method"], "Default");
+            assert_eq!(display["horizon_lock_amount"], 100.0);
+            assert!((display["smoothness"].as_f64().unwrap() - 0.15).abs() < 1e-6);
+            let pending = &queue.pending_writeback[&id];
+            assert_eq!(pending["smoothing_method"], "Default");
+            assert_eq!(pending["max_zoom"], 180.0);
+            assert!(pending.get("smoothness").is_none());
+        }
+        assert!(RenderQueue::rewrite_project_params_on_disk(&url, &queue.pending_writeback[&2]).unwrap());
+        let disk: serde_json::Value = serde_json::from_str(&filesystem::read_to_string(&url).unwrap()).unwrap();
+        assert_eq!(disk["stabilization"]["method"], "Default");
+        assert_eq!(disk["stabilization"]["max_zoom"], 180.0);
+        assert_eq!(disk["stabilization"]["horizon_lock_amount"], 100.0);
+
+        let plain_display: serde_json::Value = serde_json::from_str(&queue.get_job_display_params(3).to_string()).unwrap();
+        assert_eq!(plain_display["smoothing_method"], "Plain 3D");
+        assert_eq!(plain_display["horizon_lock_amount"], 100.0);
+
+        // Manually selecting Optimal path while horizon lock is already active is preserved across later edits.
+        queue.batch_update_params_inner(&[1, 2], &serde_json::json!({"smoothing_method": "Optimal path"}), true);
+        queue.batch_update_params_inner(&[1, 2], &serde_json::json!({"smoothness": 0.65, "horizon_lock_amount": 85.0}), true);
+        assert_eq!(live.smoothing.read().current_id(), core::smoothing::OPTIMAL_ID);
+        for id in [1, 2] {
+            let display: serde_json::Value = serde_json::from_str(&queue.get_job_display_params(id).to_string()).unwrap();
+            assert_eq!(display["smoothing_method"], "Optimal path");
+            assert_eq!(display["horizon_lock_amount"], 85.0);
+            assert!((display["smoothness"].as_f64().unwrap() - 0.65).abs() < 1e-6);
+        }
+
+        // Turning horizon lock off and back on switches Optimal path jobs back to Default.
+        queue.batch_update_params_inner(&[1, 2], &serde_json::json!({"horizon_lock_amount": 0.0}), true);
+        queue.batch_update_params_inner(&[1, 2], &serde_json::json!({"horizon_lock_amount": 90.0}), true);
+        assert_eq!(live.smoothing.read().current_id(), core::smoothing::DEFAULT_ID);
+        for id in [1, 2] {
+            let display: serde_json::Value = serde_json::from_str(&queue.get_job_display_params(id).to_string()).unwrap();
+            assert_eq!(display["smoothing_method"], "Default");
+            assert_eq!(display["horizon_lock_amount"], 90.0);
+        }
     }
 
     #[test]

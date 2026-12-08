@@ -52,8 +52,17 @@ MenuItem {
             return;
         }
         root.smoothingMethodId = methodId;
-        smoothingMethod.refreshOptions(true);
+        smoothingMethod.refreshOptions(true, true);
         settings.setValue("smoothingMethodChoice", smoothingAlgorithms[methodId]);
+    }
+
+    // Automatically switch from Optimal path to Default when enabling horizon lock
+    // without overwriting the user's persisted startup smoothing method preference.
+    function switchOptimalToDefaultForHorizonLock(syncHorizon: bool): bool {
+        if (root._batchActive || root.smoothingMethodId !== 4) return false;
+        root.smoothingMethodId = 1;
+        smoothingMethod.refreshOptions(true, syncHorizon);
+        return true;
     }
 
     function restoreBatchPreviewMethod(stab: var): void {
@@ -63,7 +72,7 @@ MenuItem {
             const option = options.find(x => x.name === param.name);
             if (option && option.value !== param.value) controller.set_smoothing_param(param.name, param.value);
         }
-        smoothingMethod.refreshOptions(true);
+        smoothingMethod.refreshOptions(true, true);
     }
 
     function loadGyroflow(obj: var): void {
@@ -75,7 +84,7 @@ MenuItem {
             const methodIndex = smoothingAlgorithms.indexOf(stab.method);
             if (methodIndex > -1 && methodIndex !== root.smoothingMethodId) {
                 root.smoothingMethodId = methodIndex;
-                smoothingMethod.refreshOptions(false);
+                smoothingMethod.refreshOptions(false, true);
             }
             if (stab.smoothing_params) {
                 Qt.callLater(function() {
@@ -368,7 +377,7 @@ MenuItem {
         QT_TRANSLATE_NOOP("Stabilization", "Roll angle");
         const preferredMethod = settings.value("smoothingMethodChoice", "Optimal path");
         root.smoothingMethodId = !window.useMobileWorkspace && preferredMethod === "Default" ? 1 : 4;
-        smoothingMethod.refreshOptions(true);
+        smoothingMethod.refreshOptions(true, true);
         root._controlsReady = true;
         root.refreshZoomLimit();
     }
@@ -383,7 +392,7 @@ MenuItem {
         currentIndex: model.indexOf(root.displayedMethod);
         displayText: currentIndex < 0 ? (root.displayedMethod || "—") : currentText;
         onActivated: (index) => root.selectSmoothingMethod([1, 4][index]);
-        function refreshOptions(resetZoom: bool): void {
+        function refreshOptions(resetZoom: bool, syncHorizon: bool): void {
             const wasImporting = root._importing;
             root._importing = true;
             try {
@@ -456,7 +465,7 @@ MenuItem {
                 Qt.createQmlObject(qml, smoothingOptions);
                 for (const x of opt_json) root.displaySmoothingParam(x.name, x.value);
 
-                if (!root._batchActive) Qt.callLater(updateHorizonLock);
+                if (syncHorizon && !root._batchActive) Qt.callLater(updateHorizonLock);
             }
             } finally { root._importing = wasImporting; }
             root.refreshZoomLimit();
@@ -501,7 +510,12 @@ MenuItem {
         id: horizonCb;
         text: qsTr("Lock horizon");
 
-        cb.onCheckedChanged: Qt.callLater(updateHorizonLock);
+        cb.onCheckedChanged: {
+            if (!root._importing && !root._batchActive && cb.checked && root.smoothingMethodId === 4) {
+                root.switchOptimalToDefaultForHorizonLock(false);
+            }
+            Qt.callLater(updateHorizonLock);
+        }
 
         Label {
             text: qsTr("Lock amount", "Horizon locking amount");

@@ -586,6 +586,7 @@ Rectangle {
 
     property bool _batchApplySuppressed: false
     property bool _batchShutterModalOpen: false
+    property bool _pendingBatchHorizonMethodSwitch: false
 
     Timer {
         id: batchApplyTimer;
@@ -702,6 +703,7 @@ Rectangle {
             return;
         }
         _batchApplySuppressed = true;
+        _pendingBatchHorizonMethodSwitch = false;
         try {
             const p = JSON.parse(render_queue.get_job_display_params(primaryJobId));
             batchState.smoothingMethod = p.smoothing_method || "";
@@ -754,6 +756,15 @@ Rectangle {
         const hasSimpleGlobalTarget = window.isSimpleMode && render_queue.has_video_jobs;
         if (!hasSelection && !hasSimpleGlobalTarget) return;
         if (!batchState.active && !hasSimpleGlobalTarget) return;
+        if (field === "smoothness") {
+            _pendingBatchHorizonMethodSwitch = false;
+        } else if (field === "horizon_lock_amount") {
+            if (batchState.horizonLock && batchState.smoothingMethod === "Optimal path") {
+                _pendingBatchHorizonMethodSwitch = true;
+            } else if (!batchState.horizonLock) {
+                _pendingBatchHorizonMethodSwitch = false;
+            }
+        }
         batchApplyTimer.restart();
     }
 
@@ -866,9 +877,12 @@ Rectangle {
     function applyBatchParams() {
         if (useMobileWorkspace) { flushMobileSettings(); return; }
         if (!videoArea.queue) return;
+        const horizonLockAmount = batchState.horizonLock ? batchState.horizonLockAmount : 0;
         let params = {};
-        params.smoothness = batchState.smoothness / 100.0;
-        params.horizon_lock_amount = batchState.horizonLock ? batchState.horizonLockAmount : 0;
+        if (!_pendingBatchHorizonMethodSwitch) {
+            params.smoothness = batchState.smoothness / 100.0;
+        }
+        params.horizon_lock_amount = horizonLockAmount;
         const modes = ["none", "dynamic", "static"];
         params.zoom_mode = modes[batchState.zoomMode];
         params.lens_correction = batchState.lensCorrection;
@@ -876,9 +890,32 @@ Rectangle {
 
         const effectiveJobIds = batchParamJobIds();
         if (effectiveJobIds.length === 0) return;
+        const editing = render_queue.editing_job_id;
+        const updatePreview = horizonLockAmount > 0
+            && effectiveJobIds.includes(editing)
+            && videoArea.vid.loaded
+            && !videoArea.queueEditLoading;
+        const wasClean = updatePreview && videoArea.editingBaselineSnapshot
+            && videoArea.editingBaselineSnapshot === videoArea.currentEditingSnapshot();
         render_queue.auto_rotate = batchState.autoRotate;
         render_queue.set_batch_auto_rotate(JSON.stringify(effectiveJobIds), batchState.autoRotate);
         render_queue.batch_update_params(JSON.stringify(effectiveJobIds), JSON.stringify(params));
+        if (horizonLockAmount > 0 || !batchState.horizonLock) {
+            _pendingBatchHorizonMethodSwitch = false;
+        }
+        if (horizonLockAmount > 0) {
+            if (updatePreview) {
+                const project = JSON.parse(render_queue.get_gyroflow_data(editing) || "{}");
+                if (project.stabilization && project.stabilization.method === "Default"
+                    && window.stab && window.stab.smoothingMethodId === 4) {
+                    window.stab.restoreBatchPreviewMethod(project.stabilization);
+                    if (wasClean) videoArea.captureEditingBaseline();
+                }
+            }
+            if (batchState.smoothingMethod === "Optimal path") {
+                loadBatchParams();
+            }
+        }
         videoArea.queue.matchVersion++;
     }
 

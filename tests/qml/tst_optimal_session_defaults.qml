@@ -80,6 +80,7 @@ TestCase {
         property int zoomCalls: 0
         property int iterationCalls: 0
         property var keyframeCalls: []
+        property var horizonCalls: []
         property int methodId: 4
         property var methodCalls: []
         property var methodResetCalls: []
@@ -110,7 +111,9 @@ TestCase {
         function set_max_zoom(value, count) { zoomCalls++; zoomLimit = value; iterations = count; }
         function set_max_zoom_iterations(count) { iterationCalls++; iterations = count; }
         function set_fixed_zoom(value) { }
-        function set_horizon_lock() { }
+        function set_horizon_lock(amount, roll, lockPitch, pitch, autoLock, threshold, smoothness, multiplier, limit) {
+            horizonCalls = horizonCalls.concat([[amount, roll, lockPitch, pitch, autoLock, threshold, smoothness, multiplier, limit]]);
+        }
         function set_use_gravity_vectors(value) { }
         function set_horizon_lock_integration_method(value) { }
         function set_focal_length_smoothing_enabled(value) { }
@@ -127,12 +130,15 @@ TestCase {
     QtObject {
         id: backendStub
         property bool has_video_jobs: false
+        property bool auto_rotate: false
         property string status: "inactive"
         property var methodUpdates: []
         property int editing_job_id: 0
         function get_gyroflow_data(id) {
-            const method = methodUpdates.slice(-1)[0][1].smoothing_method;
-            return JSON.stringify({stabilization: {method:method, smoothing_params:[{name:"smoothness",value:.67}]}});
+            const last = methodUpdates.slice(-1)[0][1];
+            const method = last.smoothing_method || (last.horizon_lock_amount > 0 ? "Default" : "Optimal path");
+            const smoothness = method === "Default" && !last.smoothing_method ? .15 : .67;
+            return JSON.stringify({stabilization: {method:method, smoothing_params:[{name:"smoothness",value:smoothness}]}});
         }
         property bool batch_sync_ai_method: false
         function has_match_results() { return false; }
@@ -195,9 +201,11 @@ TestCase {
     function zoomControl(panel) { return find(panel,x => x.keyframe === "MaxZoom" && x.slider !== undefined); }
     function methodControl(panel) { return find(panel,x => x.objectName === "smoothingMethod"); }
     function chooseMethod(panel,index) { methodControl(panel).activated(index); wait(30); }
-    function clearCalls() { controllerStub.smoothnessCalls=[]; controllerStub.zoomCalls=0; controllerStub.iterationCalls=0; controllerStub.keyframeCalls=[]; controllerStub.methodCalls=[]; controllerStub.methodResetCalls=[]; }
+    function clearCalls() { controllerStub.smoothnessCalls=[]; controllerStub.zoomCalls=0; controllerStub.iterationCalls=0; controllerStub.keyframeCalls=[]; controllerStub.horizonCalls=[]; controllerStub.methodCalls=[]; controllerStub.methodResetCalls=[]; }
     function init() {
         windowStub.useMobileWorkspace=false; windowStub.batchState.active=false; windowStub.batchState.smoothness=50;
+        windowStub.batchState.smoothingMethod=""; windowStub.batchState.horizonLock=false; windowStub.batchState.horizonLockAmount=100;
+        windowStub.videoArea.captures=0; windowStub.videoArea.snapshot="clean";
         windowStub.stab=null; controllerStub.methodId=4;
         controllerStub.methodValues=({1:{smoothness:0.15,alpha_0_1s:0.10},4:{smoothness:0.5}});
         controllerStub.methodBudgets=({1:180,4:120});
@@ -391,5 +399,112 @@ TestCase {
         const second=fullPanel();
         compare(second.getParamElement("smoothness").field.value,50); compare(zoomControl(second).value,120);
         verify(!settingsStub.writes.some(k => k.indexOf("smoothing-")===0));
+    }
+    function test_enabling_horizon_lock_in_full_mode_switches_optimal_to_default() {
+        const full=fullPanel(), simple=simplePanel();
+        settingsStub.values.smoothingMethodChoice="Optimal path";
+        settingsStub.writes=[]; clearCalls();
+        full.horizonCb.checked=true; wait(40);
+        compare(controllerStub.methodCalls,[1]);
+        compare(controllerStub.methodResetCalls,[true]);
+        compare(full.smoothingMethodId,1);
+        compare(methodControl(full).currentIndex,0);
+        compare(methodControl(simple).currentIndex,0);
+        compare(zoomControl(full).value,180);
+        compare(simple.smoothnessSlider.field.value,15);
+        compare(controllerStub.smoothnessCalls.length,0);
+        verify(controllerStub.horizonCalls.length>0);
+        compare(controllerStub.horizonCalls[controllerStub.horizonCalls.length-1][0],100);
+        // Auto-switching does not overwrite the user's persisted startup preference.
+        compare(settingsStub.writes.length,0);
+        compare(settingsStub.values.smoothingMethodChoice,"Optimal path");
+        // Explicitly choosing Optimal path while horizon lock is active is preserved.
+        clearCalls();
+        chooseMethod(full,1);
+        compare(full.smoothingMethodId,4);
+        compare(methodControl(full).currentIndex,1);
+        compare(controllerStub.horizonCalls[controllerStub.horizonCalls.length-1][0],100);
+    }
+    function test_enabling_horizon_lock_in_simple_mode_switches_optimal_to_default_and_keeps_lock() {
+        const full=fullPanel(), simple=simplePanel();
+        settingsStub.values.smoothingMethodChoice="Optimal path";
+        settingsStub.writes=[]; clearCalls();
+        verify(!full.horizonCb.checked);
+        simple.horizonCb.checked=true; wait(40);
+        compare(controllerStub.methodCalls,[1]);
+        compare(controllerStub.methodResetCalls,[true]);
+        compare(full.smoothingMethodId,1);
+        compare(methodControl(full).currentIndex,0);
+        compare(methodControl(simple).currentIndex,0);
+        compare(zoomControl(full).value,180);
+        compare(simple.smoothnessSlider.field.value,15);
+        compare(controllerStub.smoothnessCalls.length,0);
+        // The hidden full panel's unchecked horizonCb must not clear simple mode's lock.
+        compare(controllerStub.horizonCalls.length,1);
+        compare(controllerStub.horizonCalls[0][0],100);
+        compare(settingsStub.writes.length,0);
+    }
+    function test_imported_optimal_project_with_horizon_lock_stays_optimal() {
+        const full=fullPanel(), simple=simplePanel(); clearCalls();
+        const project={stabilization:{method:"Optimal path",smoothing_params:[{name:"smoothness",value:.5}],horizon_lock_amount:85,horizon_lock_roll:1.5}};
+        full.loadGyroflow(project); simple.loadGyroflow(project); wait(40);
+        compare(full.smoothingMethodId,4);
+        compare(methodControl(full).currentIndex,1);
+        compare(methodControl(simple).currentIndex,1);
+        compare(controllerStub.methodCalls.length,0);
+        verify(full.horizonCb.checked);
+        verify(simple.horizonCb.checked);
+    }
+    function test_batch_horizon_lock_omits_optimal_smoothness_and_reloads_default() {
+        const request = new XMLHttpRequest();
+        request.open("GET", Qt.resolvedUrl("../../src/ui/App.qml"), false); request.send();
+        const source = request.responseText.replace(/\r\n/g, "\n");
+        function appFunction(name) {
+            const start = source.indexOf("function " + name + "(");
+            verify(start >= 0, name);
+            return source.slice(start, source.indexOf("\n    }", start) + 6);
+        }
+        const harness = Qt.createQmlObject(
+            "import QtQuick; QtObject {"
+            + " property bool useMobileWorkspace: false;"
+            + " property bool _batchApplySuppressed: false;"
+            + " property bool _pendingBatchHorizonMethodSwitch: false;"
+            + " property int loadBatchCalls: 0;"
+            + " property var batchState: window.batchState;"
+            + " property var videoArea: window.videoArea;"
+            + " property var batchApplyTimer: QtObject { property int restarts: 0; function restart() { restarts++; } }"
+            + " function loadBatchParams() { loadBatchCalls++; _pendingBatchHorizonMethodSwitch = false; window.batchState.smoothingMethod = 'Default'; window.batchState.smoothness = 15; }"
+            + " " + appFunction("batchParamJobIds")
+            + "\n" + appFunction("scheduleApplyBatchParams")
+            + "\n" + appFunction("applyBatchParams")
+            + "}", testCase);
+        const full=fullPanel(), simple=simplePanel(); clearCalls();
+        backendStub.methodUpdates=[];
+        backendStub.editing_job_id=11;
+        backendStub.has_video_jobs=true;
+        windowStub.videoArea.queue.selectedJobs=({});
+        windowStub.batchState.smoothingMethod="Optimal path";
+        windowStub.batchState.smoothness=50;
+        windowStub.batchState.horizonLock=true;
+        windowStub.batchState.horizonLockAmount=100;
+        windowStub.batchState.active=true;
+        harness.scheduleApplyBatchParams("horizon_lock_amount");
+        verify(harness._pendingBatchHorizonMethodSwitch);
+        harness.applyBatchParams();
+        compare(backendStub.methodUpdates.length, 1);
+        const sent = backendStub.methodUpdates[0];
+        compare(sent[0], [11, 22]);
+        compare(sent[1].horizon_lock_amount, 100);
+        verify(sent[1].smoothness === undefined, "Optimal smoothness must not be sent during horizon auto-switch");
+        verify(!harness._pendingBatchHorizonMethodSwitch);
+        compare(harness.loadBatchCalls, 1);
+        compare(windowStub.batchState.smoothingMethod, "Default");
+        compare(full.smoothingMethodId, 1);
+        compare(methodControl(full).currentIndex, 0);
+        compare(methodControl(simple).currentIndex, 0);
+        compare(windowStub.videoArea.captures, 1);
+        backendStub.editing_job_id=0;
+        backendStub.has_video_jobs=false;
+        harness.destroy();
     }
 }

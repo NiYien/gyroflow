@@ -317,7 +317,15 @@ Column {
     CheckBoxWithContent {
         id: horizonCb;
         text: qsTranslate("Stabilization", "Lock horizon");
-        cb.onCheckedChanged: { if (root._importing) return; Qt.callLater(root.updateHorizonLock); }
+        cb.onCheckedChanged: {
+            if (root._importing) return;
+            if (!root._batchActive && cb.checked && root.smoothingPanel && root.smoothingPanel.smoothingMethodId === 4) {
+                // Keep syncHorizon=false so the hidden full panel does not overwrite
+                // simple mode's horizon lock state with its own unchecked checkbox.
+                root.smoothingPanel.switchOptimalToDefaultForHorizonLock(false);
+            }
+            Qt.callLater(root.updateHorizonLock);
+        }
 
         Label {
             position: Label.LeftPosition;

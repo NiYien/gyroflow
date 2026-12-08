@@ -4012,17 +4012,35 @@ impl StabilizationManager {
         turn_multiplier: f64,
         tilt_accel_limit: f64,
     ) {
-        self.smoothing.write().horizon_lock.set_horizon(
-            lock_percent,
-            roll,
-            lock_pitch,
-            pitch,
-            automatic_lock,
-            turn_threshold,
-            turn_smoothing_ms,
-            turn_multiplier,
-            tilt_accel_limit,
-        );
+        let switched_to_default = {
+            let mut smooth = self.smoothing.write();
+            let was_enabled = smooth.horizon_lock.lock_enabled;
+            smooth.horizon_lock.set_horizon(
+                lock_percent,
+                roll,
+                lock_pitch,
+                pitch,
+                automatic_lock,
+                turn_threshold,
+                turn_smoothing_ms,
+                turn_multiplier,
+                tilt_accel_limit,
+            );
+            // Automatically fall back from Optimal path to Default when enabling horizon lock
+            // so the tight Optimal zoom budget does not fight horizon leveling.
+            if !was_enabled
+                && smooth.horizon_lock.lock_enabled
+                && smooth.current_id() == smoothing::OPTIMAL_ID
+            {
+                smooth.set_current(smoothing::DEFAULT_ID);
+                true
+            } else {
+                false
+            }
+        };
+        if switched_to_default {
+            self.reset_smoothing_max_zoom();
+        }
         self.invalidate_smoothing();
     }
     pub fn set_use_gravity_vectors(&self, v: bool) {
@@ -6364,6 +6382,43 @@ mod tests {
             assert_eq!(lock.horizon_lock.turn_multiplier, 1.0);
             assert_eq!(lock.horizon_lock.tilt_accel_limit, f64::INFINITY);
         }
+    }
+
+    #[test]
+    fn enabling_horizon_lock_switches_optimal_path_to_default() {
+        let manager = StabilizationManager::default();
+        assert_eq!(manager.smoothing.read().current_id(), smoothing::OPTIMAL_ID);
+        assert_eq!(manager.params.read().max_zoom, Some(120.0));
+        assert!(manager.params.read().max_zoom_linked);
+
+        // Enabling horizon lock while on Optimal path switches to Default and resets zoom budget to 180%.
+        manager.set_horizon_lock(100.0, 0.0, false, 0.0, false, 5.0, 500.0, 1.0, f64::INFINITY);
+        assert_eq!(manager.smoothing.read().current_id(), smoothing::DEFAULT_ID);
+        assert_eq!(manager.smoothing.read().current().get_name(), "Default");
+        assert!(manager.smoothing.read().horizon_lock.lock_enabled);
+        assert_eq!(manager.params.read().max_zoom, Some(180.0));
+        assert!(!manager.params.read().max_zoom_linked);
+
+        // Explicitly choosing Optimal path while horizon lock is already enabled stays on Optimal path
+        // when adjusting horizon parameters.
+        manager.set_smoothing_method(smoothing::OPTIMAL_ID);
+        manager.reset_smoothing_max_zoom();
+        manager.set_horizon_lock(80.0, 2.5, false, 0.0, false, 5.0, 500.0, 1.0, f64::INFINITY);
+        assert_eq!(manager.smoothing.read().current_id(), smoothing::OPTIMAL_ID);
+        assert_eq!(manager.params.read().max_zoom, Some(120.0));
+
+        // Disabling and re-enabling horizon lock switches back to Default again.
+        manager.set_horizon_lock(0.0, 0.0, false, 0.0, false, 5.0, 500.0, 1.0, f64::INFINITY);
+        assert_eq!(manager.smoothing.read().current_id(), smoothing::OPTIMAL_ID);
+        manager.set_horizon_lock(90.0, 0.0, false, 0.0, false, 5.0, 500.0, 1.0, f64::INFINITY);
+        assert_eq!(manager.smoothing.read().current_id(), smoothing::DEFAULT_ID);
+        assert_eq!(manager.params.read().max_zoom, Some(180.0));
+
+        // Other smoothing methods are not replaced when enabling horizon lock.
+        manager.set_horizon_lock(0.0, 0.0, false, 0.0, false, 5.0, 500.0, 1.0, f64::INFINITY);
+        manager.set_smoothing_method(2); // Plain 3D
+        manager.set_horizon_lock(100.0, 0.0, false, 0.0, false, 5.0, 500.0, 1.0, f64::INFINITY);
+        assert_eq!(manager.smoothing.read().current_id(), 2);
     }
 
     fn optical_import(project: &serde_json::Value) -> StabilizationManager {
