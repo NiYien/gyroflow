@@ -46,20 +46,33 @@ fn parse_env(raw: &str) -> Option<WorkerPriority> {
     }
 }
 
+fn default_priority(is_ios: bool) -> WorkerPriority {
+    // On iOS, the UI main thread already runs at QOS_CLASS_USER_INTERACTIVE,
+    // while QOS_CLASS_UTILITY pins render workers to E-cores and throttles
+    // Metal command buffer submission/wakeup and CPU pixel conversions.
+    if is_ios {
+        WorkerPriority::Normal
+    } else {
+        WorkerPriority::BelowNormal
+    }
+}
+
 fn resolve_inner() -> Resolved {
+    let default = default_priority(cfg!(target_os = "ios"));
     match std::env::var("GYROFLOW_WORKER_PRIORITY") {
         Ok(raw) if !raw.is_empty() => match parse_env(&raw) {
             Some(level) => Resolved { level, from_env: true },
             None => {
                 log::warn!(
                     target: "lifecycle",
-                    "GYROFLOW_WORKER_PRIORITY={} invalid, falling back to below_normal",
-                    raw
+                    "GYROFLOW_WORKER_PRIORITY={} invalid, falling back to {}",
+                    raw,
+                    default.as_str()
                 );
-                Resolved { level: WorkerPriority::BelowNormal, from_env: true }
+                Resolved { level: default, from_env: true }
             }
         },
-        _ => Resolved { level: WorkerPriority::BelowNormal, from_env: false },
+        _ => Resolved { level: default, from_env: false },
     }
 }
 
@@ -176,4 +189,15 @@ unsafe fn libc_errno() -> *mut i32 {
 #[cfg(not(any(windows, unix)))]
 fn set_priority_native(_level: WorkerPriority) -> Result<(), String> {
     Err("unsupported platform".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_worker_priority_uses_normal_on_ios() {
+        assert_eq!(default_priority(true), WorkerPriority::Normal);
+        assert_eq!(default_priority(false), WorkerPriority::BelowNormal);
+    }
 }

@@ -108,6 +108,32 @@ pub struct WgpuWrapper {
     metal_u16_buffer_compute: bool,
 }
 
+fn build_device_limits(adapter_limits: &wgpu::Limits, is_mobile: bool) -> wgpu::Limits {
+    let max_buffer_bits = if is_mobile { 29 } else { 31 };
+    let max_storage_buffer_bits = if is_mobile { 27 } else { 31 };
+
+    // Clamp every default limit down to what the adapter actually supports.
+    // Mobile GPUs such as Apple A-series expose tighter non-resolution limits
+    // (e.g. max_inter_stage_shader_variables = 15 vs WebGPU default 16);
+    // leaving any field above adapter_limits causes request_device to fail and
+    // forces every frame onto CPU stabilization.
+    let mut limits = wgpu::Limits::default()
+        .using_resolution(adapter_limits.clone())
+        .or_worse_values_from(adapter_limits);
+
+    limits.max_storage_buffers_per_shader_stage =
+        6.min(adapter_limits.max_storage_buffers_per_shader_stage);
+    limits.max_storage_textures_per_shader_stage =
+        4.min(adapter_limits.max_storage_textures_per_shader_stage);
+    limits.max_buffer_size =
+        ((1u64 << max_buffer_bits) - 1).min(adapter_limits.max_buffer_size);
+    limits.max_storage_buffer_binding_size =
+        ((1u64 << max_storage_buffer_bits) - 1 + 5)
+            .min(adapter_limits.max_storage_buffer_binding_size);
+
+    limits
+}
+
 fn metal_u16_buffers_eligible(buffers: &Buffers, params: &KernelParams, format: wgpu::TextureFormat) -> bool {
     if format != wgpu::TextureFormat::Rgba16Uint || params.bytes_per_pixel != 8 || params.pix_element_count != 4
         || !buffers.input.texture_copy || !buffers.output.texture_copy
@@ -422,31 +448,11 @@ impl WgpuWrapper {
                     .unwrap();
                     let mtl_dev = mtl_cq.device();
 
-                    let max_buffer_bits = if cfg!(any(target_os = "android", target_os = "ios")) {
-                        29
-                    } else {
-                        31
-                    };
-                    let max_storage_buffer_bits =
-                        if cfg!(any(target_os = "android", target_os = "ios")) {
-                            27
-                        } else {
-                            31
-                        };
-
                     let adapter_limits = adapter.limits();
-                    let mut limits =
-                        wgpu::Limits::default().using_resolution(adapter_limits.clone());
-
-                    limits.max_storage_buffers_per_shader_stage =
-                        6.min(adapter_limits.max_storage_buffers_per_shader_stage);
-                    limits.max_storage_textures_per_shader_stage =
-                        4.min(adapter_limits.max_storage_textures_per_shader_stage);
-                    limits.max_buffer_size =
-                        ((1 << max_buffer_bits) - 1).min(adapter_limits.max_buffer_size);
-                    limits.max_storage_buffer_binding_size = ((1 << max_storage_buffer_bits) - 1
-                        + 5)
-                    .min(adapter_limits.max_storage_buffer_binding_size);
+                    let limits = build_device_limits(
+                        &adapter_limits,
+                        cfg!(any(target_os = "android", target_os = "ios")),
+                    );
 
                     adapter
                         .create_device_from_hal(
@@ -471,31 +477,11 @@ impl WgpuWrapper {
                         .map_err(|e| WgpuError::RequestDevice(e))
                 },
                 _ => {
-                    let max_buffer_bits = if cfg!(any(target_os = "android", target_os = "ios")) {
-                        29
-                    } else {
-                        31
-                    };
-                    let max_storage_buffer_bits =
-                        if cfg!(any(target_os = "android", target_os = "ios")) {
-                            27
-                        } else {
-                            31
-                        };
                     let adapter_limits = adapter.limits();
-
-                    let mut limits =
-                        wgpu::Limits::default().using_resolution(adapter_limits.clone());
-
-                    limits.max_storage_buffers_per_shader_stage =
-                        6.min(adapter_limits.max_storage_buffers_per_shader_stage);
-                    limits.max_storage_textures_per_shader_stage =
-                        4.min(adapter_limits.max_storage_textures_per_shader_stage);
-                    limits.max_buffer_size =
-                        ((1 << max_buffer_bits) - 1).min(adapter_limits.max_buffer_size);
-                    limits.max_storage_buffer_binding_size = ((1 << max_storage_buffer_bits) - 1
-                        + 5)
-                    .min(adapter_limits.max_storage_buffer_binding_size);
+                    let mut limits = build_device_limits(
+                        &adapter_limits,
+                        cfg!(any(target_os = "android", target_os = "ios")),
+                    );
 
                     let mut result = Err(WgpuError::NoAvailableAdapter);
                     for _ in 0..4 {
@@ -1451,6 +1437,23 @@ mod tests {
         buffers.input = descriptor(0, 3, 128, true); assert!(!valid(&buffers, &params));
         buffers.input = descriptor(1, 0, 128, true); buffers.output = descriptor(2, 0, 128, true);
         assert!(!valid(&buffers, &params));
+    }
+
+    #[test]
+    fn device_limits_clamp_tighter_mobile_adapter_limits() {
+        let mut adapter_limits = wgpu::Limits::default();
+        // Apple A-series Metal adapters report 15 inter-stage shader variables.
+        adapter_limits.max_inter_stage_shader_variables = 15;
+        adapter_limits.max_texture_dimension_2d = 16384;
+        adapter_limits.min_uniform_buffer_offset_alignment = 256;
+
+        let requested = build_device_limits(&adapter_limits, true);
+        assert_eq!(requested.max_inter_stage_shader_variables, 15);
+        assert_eq!(requested.max_texture_dimension_2d, 16384);
+        assert!(
+            requested.check_limits(&adapter_limits),
+            "requested limits must not exceed adapter limits"
+        );
     }
 
     #[test]

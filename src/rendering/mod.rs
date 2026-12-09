@@ -139,7 +139,9 @@ fn set_gpu_type_from_name_with_device_type(
         *GPU_TYPE.write() = GpuType::Amd;
     } else if lower.contains("intel") && !lower.contains("intel(r) core(tm)") {
         *GPU_TYPE.write() = GpuType::Intel;
-    } else if lower.contains("apple m") {
+    } else if lower.contains("apple m")
+        || (cfg!(target_os = "ios") && lower.contains("apple "))
+    {
         *GPU_TYPE.write() = GpuType::AppleSilicon;
     } else if lower.contains("adreno") {
         *GPU_TYPE.write() = if cfg!(target_os = "android") {

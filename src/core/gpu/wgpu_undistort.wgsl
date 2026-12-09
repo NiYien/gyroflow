@@ -417,18 +417,27 @@ fn sample_input_at(uv_param: vec2<f32>, jac: vec4<f32>) -> vec4<f32> {
 }
 
 const GRID_SIZE: i32 = 9;
-var<private> a: array<f32, GRID_SIZE>; var<private> b: array<f32, GRID_SIZE>; var<private> c: array<f32, GRID_SIZE>; var<private> d: array<f32, GRID_SIZE>;
-var<private> alpha: array<f32, GRID_SIZE>; var<private> mu: array<f32, GRID_SIZE>; var<private> z: array<f32, GRID_SIZE>;
 
-fn cubic_spline_coefficients(mesh: ptr<function, array<f32, GRID_SIZE>>, step: i32, offset: i32, size: f32) {
+// Keep spline scratch arrays function-local instead of module-level var<private>
+// so fragment shaders that never touch mesh interpolation do not carry 252 bytes
+// of per-thread private storage on mobile TBDR GPUs.
+fn cubic_spline_interpolate(mesh: ptr<function, array<f32, GRID_SIZE>>, step: i32, offset: i32, x: f32, size: f32) -> f32 {
     const n: i32 = GRID_SIZE;
+    var a: array<f32, GRID_SIZE>;
+    var b: array<f32, GRID_SIZE>;
+    var c: array<f32, GRID_SIZE>;
+    var d: array<f32, GRID_SIZE>;
+    var alpha: array<f32, GRID_SIZE>;
+    var mu: array<f32, GRID_SIZE>;
+    var z: array<f32, GRID_SIZE>;
+
     let h = size / f32(n - 1);
     let inv_h = 1.0 / h;
     let three_inv_h = 3.0 * inv_h;
     let h_over_3 = h / 3.0;
     let inv_3h = 1.0 / (3.0 * h);
     for (var i = 0; i < n; i++) { a[i] = (*mesh)[(i + offset) * step]; }
-    for (var i = 1; i < n - 1; i++) {alpha[i] = three_inv_h * (a[i + 1] - 2.0 * a[i] + a[i - 1]); }
+    for (var i = 1; i < n - 1; i++) { alpha[i] = three_inv_h * (a[i + 1] - 2.0 * a[i] + a[i - 1]); }
 
     mu[0] = 0.0;
     z[0] = 0.0;
@@ -445,14 +454,11 @@ fn cubic_spline_coefficients(mesh: ptr<function, array<f32, GRID_SIZE>>, step: i
         b[j] = (a[j + 1] - a[j]) * inv_h - h_over_3 * (c[j + 1] + 2.0 * c[j]);
         d[j] = (c[j + 1] - c[j]) * inv_3h;
     }
-}
 
-fn cubic_spline_interpolate2(n: i32, x: f32, size: f32) -> f32 {
     if (x <= 0.0) {
         return a[0] + b[0] * x;
     }
     if (x >= size) {
-        let h = size / f32(n - 1);
         let slope = b[n - 2] + 2.0 * c[n - 2] * h + 3.0 * d[n - 2] * h * h;
         return a[n - 1] + slope * (x - size);
     }
@@ -479,8 +485,7 @@ fn bivariate_spline_interpolate(base: i32, size_x: f32, size_y: f32, mesh_offset
         // intermediate_values[j] = cubic_spline_interpolate1(aa, bb, cc, dd, GRID_SIZE, x, size_x);
     }
 
-    cubic_spline_coefficients(&intermediate_values, 1, 0, size_y);
-    return cubic_spline_interpolate2(GRID_SIZE, y, size_y);
+    return cubic_spline_interpolate(&intermediate_values, 1, 0, y, size_y);
 }
 
 fn interpolate_mesh(base: i32, width: f32, height: f32, pos: vec2<f32>) -> vec2<f32> {
