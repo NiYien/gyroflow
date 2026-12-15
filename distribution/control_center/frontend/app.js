@@ -561,6 +561,9 @@ function showView(target) {
   if (target === 'hidden') {
     loadHiddenView();
   }
+  if (target === 'camcore') {
+    loadCamCoreView();
+  }
 }
 
 document.querySelectorAll('.nav-btn').forEach(btn => {
@@ -3159,6 +3162,254 @@ document.getElementById('apply-hidden-btn')?.addEventListener('click', async () 
     result.textContent = `调用失败: ${String(e)}`;
     result.className = 'text-sm text-red-600 flex-1';
     btn.disabled = false;
+  }
+});
+
+// ---- CamCore Release view ----
+
+async function loadCamCoreView() {
+  const verEl = document.getElementById('cc-online-ver');
+  const metaEl = document.getElementById('cc-online-meta');
+  const panStatusEl = document.getElementById('cc-pan123-status');
+  const panMetaEl = document.getElementById('cc-pan123-meta');
+  const ghStatusEl = document.getElementById('cc-gh-status');
+  const runSel = document.getElementById('cc-run-select');
+  if (!verEl) return;
+
+  metaEl.textContent = '刷新中...';
+  try {
+    const r = await pywebview.api.get_camcore_state();
+    if (!r.ok) {
+      metaEl.textContent = `加载失败: ${r.error || '未知错误'}`;
+      return;
+    }
+    const inst = r.installer || null;
+    if (inst && inst.version) {
+      verEl.textContent = `v${inst.version}`;
+      const plats = Object.keys(inst.platforms || {});
+      metaEl.textContent = plats.length ? plats.join(' · ') : (inst.release_tag || '');
+      ghStatusEl.textContent = inst.github_tag || inst.release_tag || '-';
+    } else {
+      verEl.textContent = '未配置';
+      metaEl.textContent = r.errors?.vercel || '尚未写入 CAMCORE_RELEASE_POLICY_JSON';
+      ghStatusEl.textContent = '-';
+    }
+
+    const p123 = r.pan123 || {};
+    if (p123.checked && p123.exists) {
+      const names = (p123.files || []).map(f => f.name);
+      panStatusEl.textContent = r.cn_pan123_enabled ? `已启用 (${names.length} 文件)` : `已上传 (${names.length} 文件 · 未切流)`;
+      panMetaEl.textContent = `${p123.folder}: ${names.join(', ') || '(空)'}`;
+    } else if (p123.checked) {
+      panStatusEl.textContent = '未上传';
+      panMetaEl.textContent = `目录 ${p123.folder || '-'} 不存在`;
+    } else {
+      panStatusEl.textContent = '-';
+      panMetaEl.textContent = p123.error || '无 123 目录信息';
+    }
+
+    const runs = r.runs || [];
+    if (!runs.length) {
+      runSel.innerHTML = `<option value="">${escapeHtml(r.errors?.github || '暂无构建记录')}</option>`;
+    } else {
+      runSel.innerHTML = runs.map(run => {
+        const badge = run.conclusion === 'success' ? '✓' : (run.status === 'in_progress' ? '⏳' : (run.conclusion || run.status));
+        const label = `${badge} #${run.run_number || run.id} (${run.head_sha}) · ${fmtRelativeTime(run.created_at)} · ${run.display_title}`;
+        return `<option value="${escapeHtml(run.id)}">${escapeHtml(label)}</option>`;
+      }).join('');
+    }
+  } catch (e) {
+    metaEl.textContent = `调用失败: ${String(e)}`;
+  }
+}
+
+document.getElementById('camcore-refresh-btn')?.addEventListener('click', () => loadCamCoreView());
+
+document.getElementById('cc-trigger-btn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('cc-trigger-btn');
+  const st = document.getElementById('cc-trigger-status');
+  const plat = document.getElementById('cc-build-platform')?.value || 'all';
+  btn.disabled = true;
+  st.textContent = '触发中...';
+  try {
+    const r = await pywebview.api.trigger_camcore_build(plat, 'universal-apple-darwin');
+    st.textContent = r.ok ? `已触发 (${plat})，稍候点「刷新状态」查看进度` : `失败: ${r.error}`;
+  } catch (e) {
+    st.textContent = `调用失败: ${String(e)}`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById('cc-publish-btn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('cc-publish-btn');
+  const st = document.getElementById('cc-publish-status');
+  const out = document.getElementById('cc-publish-output');
+  const runId = document.getElementById('cc-run-select')?.value || '';
+  const version = document.getElementById('cc-version-input')?.value?.trim() || '';
+  const uploadPan123 = !!document.getElementById('cc-opt-pan123')?.checked;
+  const publishGithub = !!document.getElementById('cc-opt-github')?.checked;
+  if (!runId) {
+    st.textContent = '请先选择一个已完成的 Actions Run';
+    return;
+  }
+  if (ccPubState.token) {
+    st.textContent = '已有 CamCore 发布在进行';
+    return;
+  }
+  btn.disabled = true;
+  st.textContent = '启动发布任务...';
+  out.classList.add('hidden');
+  try {
+    const r = await pywebview.api.publish_camcore_release(runId, version, uploadPan123, publishGithub);
+    if (r.ok && r.token) {
+      st.textContent = '发布中，进度见下方';
+      ccPubStartPolling(r.token);
+    } else {
+      st.textContent = `发布失败: ${r.error || '未知错误'}`;
+      btn.disabled = false;
+    }
+  } catch (e) {
+    st.textContent = `调用失败: ${String(e)}`;
+    btn.disabled = false;
+  }
+});
+
+// ---- CamCore publish progress (TASKS + poll_publish_progress, like the 123 sync panel) ----
+
+const ccPubState = { token: null, pollHandle: null, startedAt: 0, logBuf: [] };
+
+const CC_PHASE_LABEL = { download: '下载', github: 'GitHub', pan123: '123 云盘' };
+
+function ccPubAppendLog(line) {
+  ccPubState.logBuf.push(line);
+  if (ccPubState.logBuf.length > 600) ccPubState.logBuf = ccPubState.logBuf.slice(-600);
+  const el = document.getElementById('cc-log');
+  if (!el) return;
+  el.textContent = ccPubState.logBuf.join('\n');
+  el.scrollTop = el.scrollHeight;
+}
+
+function ccPubRenderProgress(evt) {
+  const phase = String(evt.phase || '');
+  const label = String(evt.label || '');
+  const cur = Number(evt.current);
+  const tot = Number(evt.total);
+  const bar = document.getElementById('cc-progress-bar');
+  const meta = document.getElementById('cc-progress-meta');
+  const head = `[${CC_PHASE_LABEL[phase] || phase || '—'}] ${label}`.trim();
+  if (Number.isFinite(cur) && Number.isFinite(tot) && tot > 0) {
+    const pct = Math.min(100, Math.max(0, Math.round((cur / tot) * 100)));
+    bar.style.width = `${pct}%`;
+    meta.textContent = `${head} · ${evt.message || ''} (${pct}%)`;
+  } else {
+    meta.textContent = `${head} · ${evt.message || '进行中...'}`;
+  }
+}
+
+function ccPubStopPolling() {
+  if (ccPubState.pollHandle) {
+    clearInterval(ccPubState.pollHandle);
+    ccPubState.pollHandle = null;
+  }
+  ccPubState.token = null;
+}
+
+function ccPubStartPolling(token) {
+  ccPubStopPolling();
+  ccPubState.logBuf = [];
+  ccPubState.token = token;
+  ccPubState.startedAt = Date.now();
+  document.getElementById('cc-progress-panel').classList.remove('hidden');
+  document.getElementById('cc-progress-bar').style.width = '0%';
+  document.getElementById('cc-phase-line').textContent = '等待启动...';
+  document.getElementById('cc-progress-meta').textContent = '';
+  document.getElementById('cc-elapsed').textContent = '';
+  document.getElementById('cc-log').textContent = '';
+  document.getElementById('cc-cancel-btn').disabled = false;
+
+  let polling = false;
+  ccPubState.pollHandle = setInterval(async () => {
+    if (!ccPubState.token || polling) return;
+    polling = true;
+    try {
+      let r;
+      try {
+        r = await pywebview.api.poll_publish_progress(ccPubState.token);
+      } catch (e) {
+        ccPubAppendLog(`[poll error] ${e}`);
+        return;
+      }
+      if (!r || !r.ok) {
+        ccPubAppendLog(`[poll error] ${r?.error || 'unknown'}`);
+        ccPubFinish({ task_ok: false, error: r?.error || '进度查询失败' });
+        return;
+      }
+      for (const evt of (r.events || [])) {
+        const ts = new Date((evt.ts || Date.now() / 1000) * 1000).toLocaleTimeString();
+        if (evt.type === 'progress') {
+          ccPubRenderProgress(evt);
+        } else if (evt.type === 'log') {
+          ccPubAppendLog(`[${ts}] ${evt.message || ''}`);
+        } else if (evt.type === 'status') {
+          document.getElementById('cc-phase-line').textContent = evt.message || '';
+          document.getElementById('cc-progress-bar').style.width = '0%';
+          document.getElementById('cc-progress-meta').textContent = '';
+          ccPubAppendLog(`[${ts}] ── ${evt.message || ''} ──`);
+        } else if (evt.type === 'error') {
+          ccPubAppendLog(`[${ts}] ✗ 错误: ${evt.message || ''}`);
+          if (evt.detail) ccPubAppendLog(evt.detail);
+        } else if (evt.type === 'success') {
+          ccPubAppendLog(`[${ts}] ✓ 发布完成`);
+        }
+      }
+      const sec = Math.floor((Date.now() - ccPubState.startedAt) / 1000);
+      document.getElementById('cc-elapsed').textContent = `${sec}s`;
+      if (r.finished) ccPubFinish(r);
+    } finally {
+      polling = false;
+    }
+  }, 500);
+}
+
+async function ccPubFinish(r) {
+  ccPubStopPolling();
+  const sec = Math.floor((Date.now() - ccPubState.startedAt) / 1000);
+  const st = document.getElementById('cc-publish-status');
+  const out = document.getElementById('cc-publish-output');
+  document.getElementById('cc-publish-btn').disabled = false;
+  document.getElementById('cc-cancel-btn').disabled = true;
+  let alertMsg;
+  if (r.task_ok) {
+    const s = r.summary || {};
+    document.getElementById('cc-progress-bar').style.width = '100%';
+    document.getElementById('cc-phase-line').textContent = `✓ 发布完成 v${s.version || '?'} (${sec}s)`;
+    document.getElementById('cc-progress-meta').textContent = '';
+    st.textContent = `发布完成: v${s.version || '?'} · ${s.deploy_note || ''}`;
+    out.textContent = JSON.stringify(s, null, 2);
+    out.classList.remove('hidden');
+    alertMsg = `✓ CamCore v${s.version || '?'} 发布完成 (${sec}s)\n\n` +
+               `• GitHub: ${s.github_release_url ? '已上传' : '跳过'}\n` +
+               `• 123 云盘: ${s.pan123_uploaded ? '已上传 ' + (s.cn_tag || '') : '跳过'}\n` +
+               `• 官网: ${s.deploy_note || ''}`;
+    await loadCamCoreView();
+  } else {
+    const err = r.error || '未知错误';
+    document.getElementById('cc-phase-line').textContent = `✗ 失败: ${err}`;
+    st.textContent = `发布失败: ${err}`;
+    alertMsg = `✗ CamCore 发布失败 (${sec}s)\n\n${err}\n\n详情见日志。`;
+  }
+  setTimeout(() => alert(alertMsg), 50);
+}
+
+document.getElementById('cc-cancel-btn')?.addEventListener('click', async () => {
+  if (!ccPubState.token) return;
+  if (!confirm('确定取消当前 CamCore 发布?\n更新官网之前取消，官网下载信息不变；已上传的文件保留，重新发布会覆盖。')) return;
+  try {
+    const r = await pywebview.api.cancel_publish(ccPubState.token);
+    ccPubAppendLog(`[cancel] ${r?.message || r?.error || 'sent'}`);
+  } catch (e) {
+    ccPubAppendLog(`[cancel error] ${e}`);
   }
 });
 

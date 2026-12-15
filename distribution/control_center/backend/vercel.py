@@ -154,7 +154,7 @@ class VercelClient:
         url = f"https://api.vercel.com/v10/projects/{self.project}/env"
         body = []
         for key, value in mapping.items():
-            if key == "NIYIEN_RELEASE_POLICY_JSON":
+            if key in ("NIYIEN_RELEASE_POLICY_JSON", "CAMCORE_RELEASE_POLICY_JSON"):
                 # Formatting whitespace consumes the shared 64 KB env budget.
                 value = json.dumps(json.loads(value), ensure_ascii=False, separators=(",", ":"))
             body.append({

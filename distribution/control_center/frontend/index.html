@@ -18,6 +18,7 @@
     <nav class="flex-1 space-y-1 text-sm">
       <button data-view="dashboard" class="nav-btn active w-full text-left px-3 py-2 rounded-md bg-slate-800">Dashboard</button>
       <button data-view="publish" class="nav-btn w-full text-left px-3 py-2 rounded-md hover:bg-slate-800">发布中心</button>
+      <button data-view="camcore" class="nav-btn w-full text-left px-3 py-2 rounded-md hover:bg-slate-800">CamCore 发布</button>
       <button data-view="hidden" class="nav-btn w-full text-left px-3 py-2 rounded-md hover:bg-slate-800">隐藏管理</button>
       <button data-view="stats" class="nav-btn w-full text-left px-3 py-2 rounded-md hover:bg-slate-800">统计</button>
       <button data-view="settings" class="nav-btn w-full text-left px-3 py-2 rounded-md hover:bg-slate-800">设置</button>
@@ -489,6 +490,100 @@
     </section>
 
     <!-- Hidden Management view (release-hidden-management capability) -->
+    <!-- CamCore Release view -->
+    <section data-view="camcore" class="view hidden">
+      <header class="flex items-baseline justify-between mb-4">
+        <div>
+          <h1 class="text-2xl font-semibold">CamCore 发布</h1>
+          <p class="text-sm text-slate-500">触发 Win + macOS 构建，并一键同步到 123 云盘、GitHub Releases 与官网 Manifest</p>
+        </div>
+        <button id="camcore-refresh-btn" class="px-3 py-1.5 text-sm rounded-md bg-slate-900 text-white hover:bg-slate-700">刷新状态</button>
+      </header>
+
+      <div class="grid grid-cols-3 gap-3 mb-5">
+        <div class="p-4 bg-white rounded-lg border-l-4 border-blue-500 shadow-sm">
+          <div class="text-[11px] font-semibold text-blue-600 tracking-wider">ONLINE VERSION</div>
+          <div class="text-lg font-semibold mt-1" id="cc-online-ver">-</div>
+          <div class="text-xs text-slate-500 mt-0.5" id="cc-online-meta">等待加载...</div>
+        </div>
+        <div class="p-4 bg-white rounded-lg border-l-4 border-emerald-500 shadow-sm">
+          <div class="text-[11px] font-semibold text-emerald-600 tracking-wider">123 网盘 (CN)</div>
+          <div class="text-lg font-semibold mt-1" id="cc-pan123-status">-</div>
+          <div class="text-xs text-slate-500 mt-0.5" id="cc-pan123-meta">&nbsp;</div>
+        </div>
+        <div class="p-4 bg-white rounded-lg border-l-4 border-slate-700 shadow-sm">
+          <div class="text-[11px] font-semibold text-slate-600 tracking-wider">GITHUB RELEASES</div>
+          <div class="text-lg font-semibold mt-1" id="cc-gh-status">-</div>
+          <div class="text-xs text-slate-500 mt-0.5" id="cc-gh-meta">NiYien/camcore-releases</div>
+        </div>
+      </div>
+
+      <div class="bg-white rounded-lg shadow-sm p-5 mb-5">
+        <h2 class="font-semibold mb-2">① 触发 GitHub Actions 编译</h2>
+        <p class="text-xs text-slate-500 mb-3">在私有仓库 <code>NiYien/camcore-desktop</code> 运行 <code>release.yml</code>（macOS 自动签名与 Apple 公证）。</p>
+        <div class="flex flex-wrap gap-3 items-center">
+          <select id="cc-build-platform" class="border border-slate-300 rounded-md px-3 py-1.5 text-sm">
+            <option value="all">Windows + macOS 全部</option>
+            <option value="windows">仅 Windows</option>
+            <option value="macos">仅 macOS</option>
+          </select>
+          <button id="cc-trigger-btn" class="px-4 py-1.5 bg-blue-600 text-white text-sm rounded-md hover:bg-blue-700">触发构建</button>
+          <span id="cc-trigger-status" class="text-sm text-slate-600"></span>
+        </div>
+      </div>
+
+      <div class="bg-white rounded-lg shadow-sm p-5">
+        <h2 class="font-semibold mb-2">② 选择已完成的构建一键发布</h2>
+        <p class="text-xs text-slate-500 mb-3">自动下载 Win `.exe` + macOS `.dmg`，打包 Win `.zip` 传至 123 云盘、传原包至 GitHub Releases、更新 Vercel <code>CAMCORE_RELEASE_POLICY_JSON</code> 并重新部署官网。</p>
+        <div class="space-y-3">
+          <div>
+            <label class="text-sm text-slate-600 block mb-1">选择 CamCore Actions Run</label>
+            <select id="cc-run-select" class="w-full border border-slate-300 rounded-md px-3 py-1.5 text-sm font-mono">
+              <option value="">加载中...</option>
+            </select>
+          </div>
+          <div class="flex flex-wrap gap-4 items-center">
+            <div>
+              <label class="text-xs text-slate-600 block mb-1">版本号（留空自动从文件名识别）</label>
+              <input id="cc-version-input" class="w-40 border border-slate-300 rounded-md px-3 py-1.5 text-sm font-mono" placeholder="例如 0.2.0">
+            </div>
+            <label class="flex items-center gap-1.5 text-sm text-slate-700 mt-4">
+              <input id="cc-opt-pan123" type="checkbox" checked class="h-4 w-4">
+              上传 123 云盘并启用国内分流
+            </label>
+            <label class="flex items-center gap-1.5 text-sm text-slate-700 mt-4">
+              <input id="cc-opt-github" type="checkbox" checked class="h-4 w-4">
+              同步发布到 NiYien/camcore-releases
+            </label>
+          </div>
+          <div class="flex items-center gap-3 pt-1">
+            <button id="cc-publish-btn" class="px-4 py-2 bg-emerald-600 text-white text-sm font-medium rounded-md hover:bg-emerald-700">一键发布到 123 + GitHub + 官网</button>
+            <span id="cc-publish-status" class="text-sm text-slate-600"></span>
+          </div>
+          <!-- Publish progress: same TASKS / poll_publish_progress pipeline as the Gyroflow 123 sync panel -->
+          <div id="cc-progress-panel" class="hidden p-4 bg-slate-50 rounded-lg border border-slate-200">
+            <div class="flex items-center justify-between mb-2">
+              <h3 class="font-semibold text-sm">发布进度</h3>
+              <button id="cc-cancel-btn" class="text-xs px-2 py-1 rounded text-red-600 hover:bg-red-50">取消</button>
+            </div>
+            <div id="cc-phase-line" class="text-sm text-slate-700 mb-1">等待启动...</div>
+            <div class="w-full bg-slate-200 rounded-full h-2 overflow-hidden">
+              <div id="cc-progress-bar" class="bg-emerald-500 h-2 transition-all" style="width:0%"></div>
+            </div>
+            <div class="flex items-center justify-between mt-1 text-xs text-slate-500">
+              <span id="cc-progress-meta"></span>
+              <span id="cc-elapsed"></span>
+            </div>
+            <details class="mt-2" open>
+              <summary class="text-xs text-slate-500 cursor-pointer hover:text-slate-700">日志输出</summary>
+              <pre id="cc-log" class="text-xs font-mono bg-white border border-slate-200 rounded p-2 mt-1 max-h-64 overflow-y-auto whitespace-pre-wrap"></pre>
+            </details>
+          </div>
+          <pre id="cc-publish-output" class="hidden bg-slate-50 p-3 rounded text-xs overflow-auto max-h-60 font-mono"></pre>
+        </div>
+      </div>
+    </section>
+
     <section data-view="hidden" class="view hidden">
       <header class="flex items-baseline justify-between mb-4">
         <div>

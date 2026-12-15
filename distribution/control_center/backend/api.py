@@ -16,6 +16,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+from . import camcore as camcore_ops
 from . import cargo as cargo_ops
 from . import config as config_module
 from . import git as git_ops
@@ -4479,6 +4480,76 @@ class Api:
             }
         except Exception as e:
             return _error(e, "apply_hidden_changes")
+
+    # ---- CamCore Release ----
+
+    def get_camcore_state(self) -> dict:
+        try:
+            cfg = config_module.load_config()
+            data = camcore_ops.get_camcore_state(cfg)
+            return {"ok": True, **data}
+        except Exception as e:
+            return _error(e, "get_camcore_state")
+
+    def trigger_camcore_build(
+        self,
+        platform: str = "all",
+        macos_target: str = "universal-apple-darwin",
+    ) -> dict:
+        try:
+            cfg = config_module.load_config()
+            data = camcore_ops.trigger_camcore_build(
+                cfg, platform=platform, macos_target=macos_target
+            )
+            return {"ok": True, **data}
+        except Exception as e:
+            return _error(e, "trigger_camcore_build")
+
+    def publish_camcore_release(
+        self,
+        run_id: str,
+        version: str = "",
+        upload_pan123: bool = True,
+        publish_github: bool = True,
+    ) -> dict:
+        """Submit a CamCore publish task. Returns {ok, token} or {ok:False, error}.
+
+        Runs in TASKS like the Gyroflow publish (single task at a time, so it
+        cannot overlap a Gyroflow publish that also writes Vercel envs); the
+        frontend polls poll_publish_progress(token) and cancels with
+        cancel_publish(token). The summary of a finished task is the dict
+        camcore_ops.publish_camcore_release returns.
+        """
+        run_id_clean = str(run_id or "").strip()
+        if not run_id_clean:
+            return {"ok": False, "error": "publish_camcore_release: run_id is required"}
+
+        def _runner(reporter, task):
+            cfg = config_module.load_config()
+            # Same secret lookup as the Gyroflow publish: Vercel envs →
+            # os.environ → control_center.config.json.
+            try:
+                vercel_envs = self._vercel(cfg).list_envs_decrypted()
+            except Exception:
+                vercel_envs = {}
+            for env_name in ("GITHUB_TOKEN", "PAN123_CLIENT_ID",
+                             "PAN123_CLIENT_SECRET", "PAN123_RELEASES_ROOT_ID"):
+                cfg[self._pan123_config_key(env_name)] = self._get_publish_secret(
+                    env_name, vercel_envs=vercel_envs, cfg=cfg)
+            return camcore_ops.publish_camcore_release(
+                cfg,
+                run_id=run_id_clean,
+                version=version,
+                upload_pan123=bool(upload_pan123),
+                publish_github=bool(publish_github),
+                reporter=reporter,
+                is_cancelled=lambda: task.cancelled,
+            )
+
+        try:
+            return TASKS.submit(_runner)
+        except Exception as e:
+            return _error(e, "publish_camcore_release")
 
     # ---- Telemetry ----
 
