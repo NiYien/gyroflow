@@ -1913,6 +1913,39 @@ fn lens_data_gate_enabled() -> bool {
     enabled
 }
 
+fn format_lens_data_gate_log_summary(intent: &str, result: &serde_json::Value) -> Option<String> {
+    let jobs = result["jobs"].as_array()?;
+    if jobs.is_empty() {
+        return None;
+    }
+    let ready_count = result["ready_count"].as_u64().unwrap_or(0);
+    let mut by_group: BTreeMap<usize, (usize, std::collections::BTreeSet<&str>)> = BTreeMap::new();
+    for job in jobs {
+        let Some(lens_index) = job["lens_index"].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        let entry = by_group.entry(lens_index).or_default();
+        entry.0 += 1;
+        if let Some(reasons) = job["reasons"].as_array() {
+            for reason in reasons.iter().filter_map(|r| r.as_str()) {
+                entry.1.insert(reason);
+            }
+        }
+    }
+    let groups: Vec<String> = by_group
+        .into_iter()
+        .map(|(lens_index, (count, reasons))| {
+            let reason_list: Vec<&str> = reasons.into_iter().collect();
+            format!("L{}({count}:{})", lens_index + 1, reason_list.join("+"))
+        })
+        .collect();
+    Some(format!(
+        "[lens-data-gate] blocked intent={intent} missing={} ready={ready_count} groups=[{}]",
+        jobs.len(),
+        groups.join(", ")
+    ))
+}
+
 fn metadata_snapshot_for_job(job: &Job) -> Option<core::gyro_source::FileMetadata> {
     if let Some(stab) = job.stab.as_ref() {
         let gyro = stab.gyro.read();
@@ -17813,7 +17846,11 @@ impl RenderQueue {
             return QString::from(r#"{"jobs":[]}"#);
         }
         let manual_edit = core::settings::get_bool("lens_group_manual_edit", false);
-        QString::from(self.lens_data_dispatch_impl(manual_edit, &intent).to_string())
+        let result = self.lens_data_dispatch_impl(manual_edit, &intent);
+        if let Some(summary) = format_lens_data_gate_log_summary(&intent, &result) {
+            ::log::info!(target: "lens", "{summary}");
+        }
+        QString::from(result.to_string())
     }
 
     fn lens_data_dispatch_impl(&self, manual_edit: bool, intent: &str) -> serde_json::Value {
@@ -26228,6 +26265,27 @@ mod tests {
         queue.skip_lens_data_jobs("[1,2]".into());
         assert_eq!(queue.queue.borrow()[0].status, JobStatus::Rendering);
         assert_eq!(queue.queue.borrow()[1].skip_reason.to_string(), "user_stopped");
+    }
+
+    #[test]
+    fn lens_data_gate_log_summary_formats_missing_groups_and_skips_empty() {
+        assert_eq!(
+            format_lens_data_gate_log_summary("sync", &serde_json::json!({ "ready_count": 3, "jobs": [] })),
+            None
+        );
+
+        let payload = serde_json::json!({
+            "ready_count": 0,
+            "jobs": [
+                { "job_id": 10, "lens_index": 2, "reasons": ["focal"] },
+                { "job_id": 11, "lens_index": 2, "reasons": ["focal"] },
+                { "job_id": 12, "lens_index": 0, "reasons": ["sensor", "anamorphic"] }
+            ]
+        });
+        assert_eq!(
+            format_lens_data_gate_log_summary("sync", &payload).as_deref(),
+            Some("[lens-data-gate] blocked intent=sync missing=3 ready=0 groups=[L1(1:anamorphic+sensor), L3(2:focal)]")
+        );
     }
 
     #[test]

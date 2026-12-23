@@ -2431,41 +2431,70 @@ Rectangle {
 
     // Simple-mode batch sync dispatch (queue mode). Shared by simpleAutoSyncBtn and by
     // RenderQueue's match-then-sync orchestration. Keeps the anamorphic confirmation.
-    // Keep the existing missing-data check, but let the user process the valid
-    // jobs. Nothing is skipped until the user chooses to continue.
+    // Keep the existing missing-data check, list the per-lens-group reasons so the user
+    // knows which slot needs attention, and let mixed queues skip invalid jobs or jump
+    // straight to the first incomplete lens group.
     function lensDataGatePasses(intent: string, onContinue: var): bool {
         let res = { jobs: [], ready_count: 0 };
         try { res = JSON.parse(render_queue.get_lens_groups_missing_data_json(intent)); } catch (e) { }
         const jobs = res.jobs || [];
         if (!jobs.length) return true;
+        let groups = {};
+        for (const j of jobs) {
+            if (typeof j.lens_index !== "number" || j.lens_index < 0) continue;
+            if (!groups[j.lens_index]) groups[j.lens_index] = {};
+            for (const r of (j.reasons || [])) groups[j.lens_index][r] = true;
+        }
+        const sortedGroups = Object.keys(groups).map(Number).sort((a, b) => a - b);
+        const firstLensIndex = sortedGroups.length > 0 ? sortedGroups[0] : -1;
+        let lines = [];
+        for (const k of sortedGroups) {
+            let reasonWords = [];
+            if (groups[k]["focal"])      reasonWords.push(qsTr("missing focal length"));
+            if (groups[k]["sensor"])     reasonWords.push(qsTr("missing sensor data for this camera model"));
+            if (groups[k]["anamorphic"]) reasonWords.push(qsTr("missing anamorphic parameters"));
+            if (reasonWords.length > 0)
+                lines.push("L" + (k + 1) + ": " + reasonWords.join(", "));
+        }
+        const detail = lines.length > 0 ? ("\n\n" + lines.join("\n")) : "";
         if (!res.ready_count) {
-            messageBox(Modal.Warning, qsTr("%1 video(s) have problems. No videos can be processed.").arg(jobs.length), [
-                { text: qsTr("Ok"), accent: true },
+            messageBox(Modal.Warning, qsTr("%1 video(s) have problems. No videos can be processed.").arg(jobs.length) + detail, [
+                { text: qsTr("Go to settings"), accent: true, clicked: function() { window.navigateToLensGroupConfig(firstLensIndex); } },
+                { text: qsTr("Cancel") },
             ]);
             return false;
         }
-        messageBox(Modal.Warning, qsTr("%1 video(s) have problems and will be skipped.").arg(jobs.length), [
+        messageBox(Modal.Warning, qsTr("%1 video(s) have problems and will be skipped.").arg(jobs.length) + detail, [
             { text: qsTr("Continue processing"), accent: true, clicked: function() {
                 render_queue.skip_lens_data_jobs(JSON.stringify(jobs.map(function(job) { return job.job_id; })));
                 onContinue();
             } },
+            { text: qsTr("Go to settings"), clicked: function() { window.navigateToLensGroupConfig(firstLensIndex); } },
             { text: qsTr("Cancel") },
         ]);
         return false;
     }
-    // Scroll the right panel to the lens-group configuration card. Mirrors
-    // TutorialOverlay.scrollIntoView (map into the panel column, walk up to the
-    // Flickable); silently no-ops when the target is not resolvable in the
-    // current layout (e.g. mobile). The gate only fires with manual edit ON,
-    // so the card's edit fields are already visible once scrolled to.
-    function navigateToLensGroupConfig(): void {
-        simpleSensorLensSection.opened = true;
+    // Open and focus the lens-group configuration card (desktop right panel or
+    // mobile Settings -> Lens tab), optionally switching the dropdown straight to
+    // targetLensIndex (0..5) so the user lands on the incomplete lens group.
+    function navigateToLensGroupConfig(targetLensIndex): void {
+        if (window.useMobileWorkspace && window.mobileUI) {
+            window.mobileUI.settingsTab = 1;
+            window.mobileUI.showPanel("settings");
+        } else {
+            simpleSensorLensSection.opened = true;
+        }
+        const focusIdx = (typeof targetLensIndex === "number" && targetLensIndex >= 0) ? targetLensIndex : -1;
         // The callLater callback stays an untyped closure and swallows its own
         // errors: a `: void` function throwing inside a delayed callback hits
         // the Qt 6.7.3 V4 JIT void-coercion AV, and "not resolvable" is a
         // silent no-op by design anyway.
         Qt.callLater(function() {
             try {
+                if (focusIdx >= 0 && lensGroupConfig && lensGroupConfig.item && typeof lensGroupConfig.item.focusLensGroup === "function") {
+                    lensGroupConfig.item.focusLensGroup(focusIdx);
+                }
+                if (window.useMobileWorkspace) return;
                 const t = lensGroupConfigCard;
                 if (!rightPanel || !rightPanel.col || !t || !t.visible) return;
                 const col = rightPanel.col;

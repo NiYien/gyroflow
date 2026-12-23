@@ -3824,6 +3824,9 @@ impl StabilizationManager {
             let p = self.params.read();
             (md, (p.size.0, p.size.1), p.video_rotation)
         };
+        if size.0 == 0 || size.1 == 0 {
+            return None;
+        }
         // Manual edit ON forces the group manual focal over auto in the main
         // preview (focal-length-user-override design D10). Queue paths keep
         // their own per-job forcing rules and do not go through here.
@@ -10556,6 +10559,20 @@ mod tests {
         assert_eq!(manager.smoothing_checksum.load(SeqCst), 0);
         assert_eq!(manager.zooming_checksum.load(SeqCst), 0);
         assert_eq!(*manager.lens_group_config.read(), stored_configs_before);
+    }
+
+    #[test]
+    fn apply_lens_group_to_main_skips_when_no_video_loaded() {
+        let manager = StabilizationManager::default();
+        manager.lens_group_manual_edit.store(true, SeqCst);
+        let mut configs = niyien_lens_presets::default_lens_group_configs();
+        configs[0].focal_length_mm = Some(50.0);
+        *manager.lens_group_config.write() = configs;
+
+        // No video loaded on the main preview (params.size == (0, 0)):
+        // skip profile reconstruction instead of logging a missing-camera_db warning.
+        assert_eq!(manager.apply_lens_group_to_main(0), None);
+        assert!(manager.lens.read().fisheye_params.camera_matrix.is_empty());
     }
 
     // Builds the shape produced by `niyien_lens_presets::build_lens_profile`:

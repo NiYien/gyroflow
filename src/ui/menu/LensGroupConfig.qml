@@ -342,6 +342,12 @@ MenuItem {
         }
         selectedLensIndex = 0
     }
+    function focusLensGroup(index: int): void {
+        if (index < 0 || index >= 6) return
+        userPickedLens = true
+        selectedLensIndex = index
+        refreshUiFromSelection()
+    }
     function currentStatus(): var {
         if (isNowSelected()) return defaultStatus(0)
         return statuses[selectedLensIndex] || defaultStatus(selectedLensIndex)
